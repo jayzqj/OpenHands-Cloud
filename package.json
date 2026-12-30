@@ -1,0 +1,15 @@
+{
+  "name": "magpie-plugin-openhands-cloud",
+  "version": "0.1.0",
+  "description": "Bind a Codex thread to an existing OpenHands Cloud conversation with local tools, skills and MCP. Global AGENTS.md sync is on by default.",
+  "type": "module",
+  "main": "./OpenHands-Cloud.mjs",
+  "exports": "./OpenHands-Cloud.mjs",
+  "files": ["OpenHands-Cloud.mjs"],
+  "keywords": ["magpie", "magpie-plugin", "opencode-plugin", "openhands", "codex"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jayzqj/OpenHands-Cloud.git"
+  },
+  "magpie": { "name": "OpenHands-Cloud" }
+}

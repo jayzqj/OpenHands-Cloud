@@ -6,7 +6,7 @@
 
 ## 安装与首次使用
 
-1. 解压到固定位置，双击 Install-OpenHands-Cloud.cmd。或在该目录执行 `magpie plugin add .\OpenHands-Cloud.mjs`。按路径加载，安装后保留文件。
+1. [在 Magpie 中打开插件](https://usemagpie.ai/p/github/jayzqj/OpenHands-Cloud)，确认后点击安装，或执行 `magpie plugin add github:jayzqj/OpenHands-Cloud`。也可解压到固定位置，双击 Install-OpenHands-Cloud.cmd；按路径加载时请保留文件。只选一种安装方式。
 2. 在 Magpie 的 OpenHands-Cloud 供应商里选择浏览器登录，或填写 Cloud API Key。LLM Key 和沙箱临时密钥不适用。
 3. 在 Codex 选择 `openhands-cloud/pinned`。如用过 OH Pin，请停用旧版，两个版本共用同一份本地绑定。旧的 openhands-bridge 独立运行，避免把它配置为回退目标。建议关闭该渠道的自动重试和回退。
 4. 在 Codex 里单独发送 `OH 列表`，再发送 `OH 绑定 完整ID或会话链接`。用 `OH 状态` 核对。绑定会继承云端已有的模型、历史和权限。另一个线程必须使用不同的会话。
