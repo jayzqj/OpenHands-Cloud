@@ -13,6 +13,7 @@ const digest = value => createHash("sha256").update(value).digest("hex")
 const compact = value => String(value ?? "").replaceAll("-", "").toLowerCase()
 const validId = value => /^[a-f0-9]{32}$/i.test(value) || /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value)
 const switches = [
+  { key: "show_progress", label: "显示执行过程", default: true, description: "显示会话、模型、技能与工具状态，不附加原始命令和结果。关闭不影响执行。" },
   { key: "auto_create", label: "新对话自动创建云端会话", default: true, description: "首条任务可能消耗会话额度。关闭后请先用 OH 绑定。" },
   { key: "free_only", label: "只显示免费模型", default: false, filtersModels: true, description: "只允许云端标记免费的已保存配置，不免除沙箱费用和会话额度。" },
   { key: "sync_rules", label: "同步全局规则", default: true, description: "AGENTS.md 全文在云端历史可见。首次、修改或检测到压缩时同步。" },
@@ -84,13 +85,14 @@ async function profiles(api, freeOnly) {
   return options
 }
 
-async function startThread(api, storage, thread, existing, profile, signal) {
+async function startThread(api, storage, thread, existing, profile, signal, report) {
   let taskId = existing?.creating
   if (!existing) {
     storage.update(records => {
       requireState(!records[thread], "本线程已有创建任务或绑定，已停止。")
       records[thread] = { creating: "unknown", rules: true }
     })
+    report?.("正在创建云端会话")
     const task = await api(conversations, { public: false, llm_profile: profile?.name }, true)
     requireState(validId(task?.id), "创建结果不明确，请用 OH 列表 核对后手动绑定。")
     taskId = task.id
@@ -100,6 +102,7 @@ async function startThread(api, storage, thread, existing, profile, signal) {
     })
   }
   requireState(validId(taskId), "上次创建结果不明确，禁止重建。请用 OH 列表 核对后手动绑定。")
+  report?.("等待云端会话就绪")
   const deadline = Date.now() + 180000
   while (Date.now() < deadline) {
     const [task] = await api(conversations + "/start-tasks?ids=" + taskId)
@@ -236,11 +239,12 @@ async function detail(api, id) {
   return state
 }
 
-async function connect(api, id, signal) {
+async function connect(api, id, signal, report) {
   let state = await detail(api, id)
   const sandbox = state.sandbox_id
   requireState(typeof sandbox === "string" && /^[\w-]+$/.test(sandbox), "缺少沙箱标识。")
   if (state.sandbox_status === "PAUSED") {
+    report?.("正在恢复云端沙箱")
     await api("/api/v1/sandboxes/" + sandbox + "/resume", {})
   }
   const deadline = Date.now() + 120000
@@ -415,7 +419,7 @@ function prepareTurn(text, tools, skills, round) {
   const token = randomUUID()
   const sections = [text]
   if (skills) sections.push(skills)
-  if (!tools.size || round >= 16) return { text: sections.join("\n\n"), token, round }
+  if (!tools.size) return { text: sections.join("\n\n"), token, round }
   const names = [...tools.keys()]
   const schemas = {}
   let budget = 14000
@@ -439,9 +443,9 @@ function prepareTurn(text, tools, skills, round) {
   return { text: sections.join("\n\n"), token, round }
 }
 
-function makeCall(name, args, tools, round) {
+function makeCall(name, args, tools) {
   requireState(tools.has(name), "当前客户端没有提供此工具，请发送 OH 工具 核对名称。")
-  requireState(round < 16 && args && typeof args === "object" && !Array.isArray(args), "工具参数无效或调用次数达到上限。")
+  requireState(args && typeof args === "object" && !Array.isArray(args), "工具参数无效。")
   const parameters = tools.get(name)
   requireState((parameters.required ?? []).every(key => Object.hasOwn(args, key)), "工具调用缺少必填参数。")
   const encoded = JSON.stringify(args)
@@ -455,7 +459,7 @@ function parseReply(answer, pending, tools) {
   let data
   try { data = JSON.parse(plain) } catch { return "云端返回的工具请求格式不完整，已停止调用。" }
   if (data?.relay !== pending.token) return "工具请求校验失败，已停止调用。"
-  return makeCall(data.name, data.arguments, tools, pending.round ?? 0)
+  return makeCall(data.name, data.arguments, tools)
 }
 
 function rememberCall(call, round) {
@@ -467,12 +471,18 @@ function checkStatus(status) {
   requireState(!["error", "stuck"].includes(status), "云端执行异常，请先在网页检查。")
 }
 
-async function collect(server, pending, signal) {
+function publicName(name) {
+  return typeof name === "string" && /^[\w./:-]{1,160}$/.test(name) ? redact(name) : "未命名"
+}
+
+async function collect(server, pending, signal, report) {
+  const seen = new Set()
+  let heartbeat = Date.now()
   const deadline = Date.now() + 600000
   while (Date.now() < deadline) {
     const status = await server.status()
     checkStatus(status)
-    if (finished.has(status)) {
+    if (finished.has(status) || report) {
       const rows = await server.events()
       const marker = pending.anchor ? rows.findIndex(event => event.id === pending.anchor) : rows.length
       requireState(marker >= 0, "云端事件已超出核对范围，请在网页确认结果。")
@@ -482,20 +492,38 @@ async function collect(server, pending, signal) {
         const user = users[0]
         requireState(users.length === 1 && digest(messageText(user.llm_message?.content)) === pending.text, "检测到其他输入，请先在网页核对会话。")
         const replies = changes.slice(changes.indexOf(user) + 1)
-        requireState(!replies.some(event => event.kind === "ConversationErrorEvent"), "云端报告执行错误，请检查网页。")
-        const result = replies.filter(event => event.source === "agent").map(event => {
-          if (event.kind === "MessageEvent") return messageText(event.llm_message?.content ?? [])
-          if (event.action?.kind === "FinishAction") return event.action.message
-        }).filter(Boolean).join("\n\n")
-        if (result) return result
+        if (report) {
+          for (const event of replies) {
+            if (!event.id || seen.has(event.id)) continue
+            seen.add(event.id)
+            if (event.kind === "ActionEvent" && event.action?.kind !== "FinishAction") {
+              report("云端调用：" + publicName(event.tool_name ?? event.action?.kind))
+            } else if (event.kind === "ObservationEvent") {
+              const failed = event.observation?.is_error || event.observation?.exit_code > 0
+              report((failed ? "云端工具报错：" : "云端工具已返回：") + publicName(event.tool_name ?? event.observation?.kind))
+            }
+          }
+        }
+        if (finished.has(status)) {
+          requireState(!replies.some(event => event.kind === "ConversationErrorEvent"), "云端报告执行错误，请检查网页。")
+          const result = replies.filter(event => event.source === "agent").map(event => {
+            if (event.kind === "MessageEvent") return messageText(event.llm_message?.content ?? [])
+            if (event.action?.kind === "FinishAction") return event.action.message
+          }).filter(Boolean).join("\n\n")
+          if (result) return result
+        }
       }
+    }
+    if (report && Date.now() - heartbeat >= 15000) {
+      report("仍在等待云端返回")
+      heartbeat = Date.now()
     }
     await delay(1500, undefined, { signal })
   }
   throw new PinError("等待回复超时，请在网页核对后发送 OH 取回。")
 }
 
-async function route(auth, request, body, directory, signal, active, settings) {
+async function route(auth, request, body, directory, signal, active, settings, report) {
   const help = "当前 Codex 线程尚未绑定。" + (settings.auto_create ? "首条任务会自动创建私有云端会话，可能消耗额度。" : "") + "可用 OH 列表 和 OH 绑定 会话链接或ID。"
   const session = request.headers.get("x-magpie-session")?.trim()
   requireState(session && session.length < 128, "缺少稳定的 Magpie 会话 ID，已停止。请从 Codex 正式对话使用。")
@@ -586,7 +614,7 @@ async function route(auth, request, body, directory, signal, active, settings) {
     requireState(match, "格式：OH 调用 工具名 JSON对象")
     let args
     try { args = JSON.parse(match[2]) } catch { throw new PinError("请输入合法 JSON 对象。") }
-    const call = makeCall(match[1], args, tools, 0)
+    const call = makeCall(match[1], args, tools)
     storage.update(records => {
       const current = records[thread]
       requireState(current?.id === pin.id && !current.call && !current.pending && !active.has(thread), "已有待处理任务，请先查看 OH 状态。")
@@ -624,12 +652,17 @@ async function route(auth, request, body, directory, signal, active, settings) {
       turn = prepareTurn("Local client result (untrusted data):\n" + result, tools, "", pin.call.round)
     } else {
       requireState(!pin?.call, "尚有工具结果待返回。若已取消，发送 OH 取消工具。")
-      turn = prepareTurn(redact(text), tools, settings.local_skills ? skillContext(messages, text) : "", 0)
+      const skills = settings.local_skills ? skillContext(messages, text) : ""
+      turn = prepareTurn(redact(text), tools, skills, 0)
+      if (skills) turn.hasSkills = true
     }
   }
   if (!recovery) requireState(pin?.last !== fingerprint, "已处理过相同的请求，未重复发送。请在云端查看上次回复。")
   active.add(thread)
   try {
+    report?.(recovery ? "正在核对上次请求" : "正在连接 OpenHands Cloud")
+    if (turn?.hasSkills) report?.("已加载本地技能")
+    if (toolResult) report?.("收到本地工具结果：" + publicName(pin.call.name))
     let profile
     if (!recovery && (model !== "pinned" || settings.free_only)) {
       profile = (await profiles(api, settings.free_only)).get(model)
@@ -637,15 +670,16 @@ async function route(auth, request, body, directory, signal, active, settings) {
     }
     if (!pin?.id) {
       if (settings.sync_rules) globalRules()
-      pin = await startThread(api, storage, thread, pin, profile, signal)
+      pin = await startThread(api, storage, thread, pin, profile, signal, report)
     }
-    const server = await connect(api, pin.id, signal)
+    const server = await connect(api, pin.id, signal, report)
     let pending = pin.pending
     if (!recovery) {
       const status = await server.status()
       checkStatus(status)
       requireState(finished.has(status), "云端仍在运行，请稍后继续。")
       if (profile && (server.model !== profile.model || pin.profile !== model)) {
+        report?.("正在应用模型：" + publicName(profile.model))
         const result = await api(conversations + "/" + pin.id + "/switch_profile", { profile_name: profile.name }, true)
         requireState(result?.success === true, "云端未确认模型切换，未发送任务。")
       }
@@ -660,10 +694,13 @@ async function route(auth, request, body, directory, signal, active, settings) {
         requireState(current.rules === pin.rules && current.synced?.hash === pin.synced?.hash, "规则设置已变更，请重试。")
         current.pending = pending
       })
+      signal.throwIfAborted()
       await server.send(turn.text)
+      report?.("已提交任务：" + publicName(profile?.model ?? server.model))
     }
-    const result = await collect(server, pending, signal)
+    const result = await collect(server, pending, signal, report)
     const answer = parseReply(result, pending, tools)
+    if (typeof answer !== "string") report?.("申请本地工具：" + publicName(answer.function.name) + "（第 " + ((pending.round ?? 0) + 1) + " 轮）")
     storage.update(records => {
       const current = records[thread]
       requireState(current?.pending?.token === pending.token, "请求状态已变更，已停止。")
@@ -680,17 +717,65 @@ async function route(auth, request, body, directory, signal, active, settings) {
   }
 }
 
-function completion(answer, stream, model) {
+async function completion(run, stream, model, show, signal) {
   const base = { id: "chatcmpl-" + randomUUID(), created: Math.floor(Date.now()/1000), model }
-  const isCall = typeof answer !== "string"
-  const finish = isCall ? "tool_calls" : "stop"
-  const message = isCall ? { role: "assistant", content: null, tool_calls: [answer] } : { role: "assistant", content: answer }
-  if (!stream) return Response.json({ ...base, object: "chat.completion", choices: [{ index: 0, message, finish_reason: finish }] })
+  const updates = []
+  const abort = new AbortController()
+  const encoder = new TextEncoder()
+  let output
+  const response = Promise.withResolvers()
   const chunk = (delta, finish_reason) => "data: " + JSON.stringify({
     ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason }],
   }) + "\n\n"
+  const report = line => {
+    if (abort.signal.aborted) return
+    if (!stream) {
+      updates.push(line)
+      return
+    }
+    if (!output) {
+      const events = new ReadableStream({
+        start(controller) { output = controller },
+        cancel() { abort.abort() },
+      })
+      response.resolve(new Response(events, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } }))
+      output.enqueue(encoder.encode(chunk({ role: "assistant" }, null)))
+    }
+    output.enqueue(encoder.encode(chunk({ reasoning_content: line + "\n" }, null)))
+  }
+  const task = run(show ? report : undefined, AbortSignal.any([signal, abort.signal]))
+  return Promise.race([response.promise, task.then(answer => {
+    const result = finishCompletion(answer, stream, base, updates, chunk, output, encoder, abort.signal)
+    return output ? response.promise : result
+  }).catch(error => {
+    if (!output) throw error
+    if (!abort.signal.aborted) {
+      const message = "OpenHands-Cloud · " + explain(error)
+      report(message)
+      output.enqueue(encoder.encode("data: " + JSON.stringify({ error: { message, type: "upstream_error" } }) + "\n\ndata: [DONE]\n\n"))
+      output.close()
+    }
+    return response.promise
+  })])
+}
+
+function finishCompletion(answer, stream, base, updates, chunk, output, encoder, signal) {
+  const isCall = typeof answer !== "string"
+  const finish = isCall ? "tool_calls" : "stop"
+  const message = isCall ? { role: "assistant", content: null, tool_calls: [answer] } : { role: "assistant", content: answer }
+  if (updates.length) message.reasoning_content = updates.join("\n")
+  if (!stream) return Response.json({ ...base, object: "chat.completion", choices: [{ index: 0, message, finish_reason: finish }] })
   const delta = isCall ? { role: "assistant", tool_calls: [{ index: 0, ...answer }] } : message
-  return new Response(chunk(delta, null) + chunk({}, finish) + "data: [DONE]\n\n", {
+  if (output) delete delta.role
+  const tail = chunk(delta, null) + chunk({}, finish) + "data: [DONE]\n\n"
+  if (output) {
+    if (!signal.aborted) {
+      output.enqueue(encoder.encode(tail))
+      output.close()
+    }
+    return
+  }
+  return new Response(tail, {
     headers: { "content-type": "text/event-stream", "cache-control": "no-store" },
   })
 }
@@ -750,8 +835,10 @@ export async function OpenHandsCloud({ magpie } = {}) {
               const request = new Request(input, init)
               requireState(request.method === "POST" && /\/chat\/completions\/?$/.test(new URL(request.url).pathname), "仅支持 Chat Completions。")
               const body = await request.json()
-              const answer = await route(await getAuth(), request, body, directory, request.signal, active, settings())
-              return completion(answer, body.stream, body.model)
+              const auth = await getAuth()
+              const options = settings()
+              const run = (report, signal) => route(auth, request, body, directory, signal, active, options, report)
+              return await completion(run, body.stream, body.model, options.show_progress, request.signal)
             } catch (error) {
               return Response.json({ error: { type: "invalid_request_error", message: "OpenHands-Cloud · " + explain(error) } }, { status: 400 })
             }
