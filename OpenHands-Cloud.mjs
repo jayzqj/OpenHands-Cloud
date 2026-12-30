@@ -12,7 +12,13 @@ const link = id => app + "/canvas/conversations/" + id
 const digest = value => createHash("sha256").update(value).digest("hex")
 const compact = value => String(value ?? "").replaceAll("-", "").toLowerCase()
 const validId = value => /^[a-f0-9]{32}$/i.test(value) || /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value)
-const help = "当前 Codex 线程尚未绑定。发送「OH 列表」查看已有会话，再单独发送「OH 绑定 会话链接或ID」。绑定后仅发送最新用户消息。"
+const switches = [
+  { key: "auto_create", label: "新对话自动创建云端会话", default: true, description: "首条任务可能消耗会话额度。关闭后请先用 OH 绑定。" },
+  { key: "free_only", label: "只显示免费模型", default: false, filtersModels: true, description: "只允许云端标记免费的已保存配置，不免除沙箱费用和会话额度。" },
+  { key: "sync_rules", label: "同步全局规则", default: true, description: "AGENTS.md 全文在云端历史可见。首次、修改或检测到压缩时同步。" },
+  { key: "local_tools", label: "允许客户端工具和 MCP", default: true, description: "本地执行，过滤后的结果会发往云端。请保留客户端审批。" },
+  { key: "local_skills", label: "允许按需加载本地技能", default: true, description: "将显式选中的技能文本发往云端，不上传整个技能目录。" },
+]
 const finished = new Set(["finished", "idle", "paused"])
 
 class PinError extends Error {}
@@ -26,7 +32,7 @@ function explain(error) {
   return "连接或本地存储异常。请检查网络、文件权限和云端会话，未自动重发。"
 }
 
-async function json(url, headers, signal, body) {
+async function json(url, headers, signal, body, readReply = false) {
   const response = await fetch(url, {
     method: body === undefined ? "GET" : "POST",
     headers: { ...headers, accept: "application/json", ...(body === undefined ? {} : { "content-type": "application/json" }) },
@@ -47,7 +53,7 @@ async function json(url, headers, signal, body) {
     }[status] ?? "云端服务报错"
     throw new PinError(reason + "（HTTP " + status + "）")
   }
-  if (body !== undefined) {
+  if (body !== undefined && !readReply) {
     await response.body?.cancel()
     return
   }
@@ -55,7 +61,67 @@ async function json(url, headers, signal, body) {
 }
 
 function cloud(key, signal) {
-  return (path, body) => json(app + path, { authorization: "Bearer " + key }, signal, body)
+  return (path, body, readReply) => json(app + path, { authorization: "Bearer " + key }, signal, body, readReply)
+}
+
+async function profiles(api, freeOnly) {
+  const data = await api("/api/v1/settings/profiles")
+  const free = new Set()
+  if (freeOnly) {
+    const catalog = await api("/api/v1/config/models/search?provider__eq=openhands&limit=100")
+    for (const item of catalog.items) {
+      if (item.free === true && !item.hidden) free.add(item.provider + "/" + item.name)
+    }
+  }
+  const options = new Map()
+  for (const item of data.profiles ?? []) {
+    if (!item.name || !item.model || typeof item.name !== "string" || typeof item.model !== "string") continue
+    if (freeOnly && !free.has(item.model)) continue
+    const slug = item.model.toLowerCase().replace(/[^a-z0-9.-]+/g, "-").slice(0, 70)
+    const id = slug + "-" + digest(item.name).slice(0, 10)
+    options.set(id, item)
+  }
+  return options
+}
+
+async function startThread(api, storage, thread, existing, profile, signal) {
+  let taskId = existing?.creating
+  if (!existing) {
+    storage.update(records => {
+      requireState(!records[thread], "本线程已有创建任务或绑定，已停止。")
+      records[thread] = { creating: "unknown", rules: true }
+    })
+    const task = await api(conversations, { public: false, llm_profile: profile?.name }, true)
+    requireState(validId(task?.id), "创建结果不明确，请用 OH 列表 核对后手动绑定。")
+    taskId = task.id
+    storage.update(records => {
+      requireState(records[thread]?.creating === "unknown", "创建记录已改变。")
+      records[thread].creating = taskId
+    })
+  }
+  requireState(validId(taskId), "上次创建结果不明确，禁止重建。请用 OH 列表 核对后手动绑定。")
+  const deadline = Date.now() + 180000
+  while (Date.now() < deadline) {
+    const [task] = await api(conversations + "/start-tasks?ids=" + taskId)
+    requireState(task && compact(task.id) === compact(taskId), "创建任务不可查，已阻止重建。")
+    if (task.status === "ERROR") {
+      storage.update(records => {
+        if (records[thread]?.creating === taskId) records[thread].creating = "unknown"
+      })
+      throw new PinError("创建失败，未自动重试。请用 OH 列表 核对并手动绑定。")
+    }
+    if (task.status === "READY") {
+      const id = compact(task.app_conversation_id)
+      requireState(validId(id), "创建任务缺少会话 ID。")
+      storage.update(records => {
+        requireState(records[thread]?.creating === taskId && !Object.values(records).some(record => record.id === id), "绑定冲突，已停止。")
+        records[thread] = { id, rules: true }
+      })
+      return storage.read()[thread]
+    }
+    await delay(1500, undefined, { signal })
+  }
+  throw new PinError("创建仍在进行，下次任务将继续查询，不重复创建。")
 }
 
 async function signIn(value) {
@@ -123,6 +189,7 @@ function store(directory, owner) {
     requireState(data.version === 1 && data.pins && typeof data.pins === "object" && !Array.isArray(data.pins), "绑定格式异常，已停止。")
     const ids = new Set()
     for (const [thread, entry] of Object.entries(data.pins)) {
+      if (/^[a-f0-9]{64}$/.test(thread) && !entry?.id && (entry?.creating === "unknown" || validId(entry?.creating))) continue
       requireState(/^[a-f0-9]{64}$/.test(thread) && validId(entry?.id) && !ids.has(compact(entry.id)), "绑定数据冲突，已停止。")
       ids.add(compact(entry.id))
       entry.rules ??= true
@@ -201,7 +268,7 @@ async function connect(api, id, signal) {
     return data.items
   }
   const send = text => json(base + "/events", auth, signal, { role: "user", content: [{ type: "text", text }], run: true })
-  return { status, events, send }
+  return { status, events, send, model: state.llm_model }
 }
 
 function messageText(content) {
@@ -428,16 +495,19 @@ async function collect(server, pending, signal) {
   throw new PinError("等待回复超时，请在网页核对后发送 OH 取回。")
 }
 
-async function route(auth, request, body, directory, signal, active) {
+async function route(auth, request, body, directory, signal, active, settings) {
+  const help = "当前 Codex 线程尚未绑定。" + (settings.auto_create ? "首条任务会自动创建私有云端会话，可能消耗额度。" : "") + "可用 OH 列表 和 OH 绑定 会话链接或ID。"
   const session = request.headers.get("x-magpie-session")?.trim()
   requireState(session && session.length < 128, "缺少稳定的 Magpie 会话 ID，已停止。请从 Codex 正式对话使用。")
   requireState(!request.headers.get("x-magpie-subagent"), "子代理请求已拦截，防止混入主线程。")
-  requireState(body.model?.split("/").at(-1) === "pinned", "请选择 openhands-cloud/pinned。")
+  const model = body.model?.split("/").at(-1)
+  requireState(model, "请选择 OpenHands-Cloud 模型。")
   const messages = body.messages
   requireState(Array.isArray(messages) && ["user","tool"].includes(messages.at(-1)?.role), "需要用户消息或本地工具结果。")
   const last = messages.at(-1)
   const toolResult = last.role === "tool"
-  const tools = toolsOf(body)
+  const tools = settings.local_tools ? toolsOf(body) : new Map()
+  requireState(!toolResult || settings.local_tools, "客户端工具已关闭，未回传结果。可用 OH 取消工具 清除等待标记。")
   let text = toolResult ? "" : userText(last.content)
   if (!toolResult && !text && /<skill>/.test(JSON.stringify(last.content))) {
     for (let index = messages.length - 2; index >= 0 && messages[index].role === "user"; index--) {
@@ -457,10 +527,10 @@ async function route(auth, request, body, directory, signal, active) {
   requireState(owner, "无法确认 Cloud 账号。")
   const storage = store(directory, String(owner))
   const pins = storage.read()
-  const pin = pins[thread]
+  let pin = pins[thread]
   if (["工具", "tools"].includes(action)) return [...tools.keys()].join("\n") || "当前请求没有提供本地工具。"
-  if (["技能", "skills"].includes(action)) return [...skillNames().keys()].map(name => "$" + name).join("\n") || "未找到用户目录下的技能。"
-  if (["帮助","help"].includes(action)) return "OH 规则 · OH 工具 · OH 技能 · OH 调用 工具名 JSON · OH 取消工具 · OH 列表 · OH 绑定 链接 · OH 状态 · OH 取回 · OH 解绑 完整ID。每个线程独占一个已存在的会话，沿用其模型和历史。"
+  if (["技能", "skills"].includes(action)) return settings.local_skills ? [...skillNames().keys()].map(name => "$" + name).join("\n") || "未找到用户目录下的技能。" : "本地技能已关闭。"
+  if (["帮助","help"].includes(action)) return "OH 规则 · OH 工具 · OH 技能 · OH 调用 工具名 JSON · OH 取消工具 · OH 列表 · OH 绑定 链接 · OH 状态 · OH 取回 · OH 解绑 完整ID。每个线程独占一个会话。"
   if (["列表","list"].includes(action)) {
     const data = await api(conversations + "/search?limit=50")
     const lines = (data.items ?? []).filter(row => validId(row.id)).map(row => {
@@ -471,20 +541,23 @@ async function route(auth, request, body, directory, signal, active) {
     })
     return lines.join("\n") || "没有可列出的会话，请在 Cloud 手动准备一个。"
   }
-  if (["状态","status"].includes(action)) return pin ? link(pin.id) + (pin.pending ? "\n有未核对的请求，请发送 OH 取回。" : pin.call ? "\n等待本地工具：" + pin.call.name : "\n已绑定，沿用云端模型。") : help
+  if (["状态","status"].includes(action)) return pin?.creating ? "创建待核对，已阻止重复创建。请用 OH 列表 核对。" : pin ? link(pin.id) + (pin.pending ? "\n有未核对的请求，请发送 OH 取回。" : pin.call ? "\n等待本地工具：" + pin.call.name : "\n已绑定。") : help
   if (["绑定","bind"].includes(action)) {
     const id = parseId(argument)
     const state = await detail(api, id)
     storage.update(records => {
+      if (records[thread]?.creating === "unknown" && !active.has(thread)) delete records[thread]
       requireState(!records[thread] || records[thread].id === id, "本线程已有绑定。请先用 OH 状态 核对。")
       requireState(!Object.entries(records).some(([key, record]) => key !== thread && record.id === id), "这个云端会话已被另一条 Codex 对话占用。")
       records[thread] ??= { id, rules: true }
     })
     return "已绑定 " + link(id) + " · " + state.llm_model + "。云端保留原历史。" +
-      (pin?.rules === false ? "全局规则同步已关闭。" : "默认同步全局规则全文，云端历史可见。不希望上传请先发送 OH 规则 关闭。")
+      (!settings.sync_rules || pin?.rules === false ? "全局规则同步已关闭。" : "默认同步全局规则全文，云端历史可见。不希望上传请先发送 OH 规则 关闭。")
   }
-  if (!pin) return help
+  if (!pin?.id && (command || toolResult)) return help
+  if (!pin && !settings.auto_create) return help
   if (action === "规则") {
+    if (!settings.sync_rules) return "供应商已关闭全局规则同步。"
     const notice = "开启后全局文件全文及后续更新会出现在该云端会话历史中。关闭不会删除历史。"
     if (!argument) return (pin.rules ? (pin.synced ? "已开启，上次同步摘要 " + pin.synced.hash.slice(0, 12) : "已开启，待同步") : "已关闭") +
       "。OH 规则 开启 / 关闭 / 重发。" + notice
@@ -540,7 +613,7 @@ async function route(auth, request, body, directory, signal, active) {
   const recovery = ["取回","recover"].includes(action)
   requireState(!active.has(thread), "本线程正在执行，请等待。")
   if (recovery) requireState(pin.pending, "没有待取回的请求。")
-  else requireState(!pin.pending, "上次发送状态待核对，已阻止重发。请先用 OH 取回。")
+  else requireState(!pin?.pending, "上次发送状态待核对，已阻止重发。请先用 OH 取回。")
   let turn
   const fingerprint = toolResult ? digest("tool:" + last.tool_call_id) :
     digest(JSON.stringify(messages.filter(message => message.role === "user").map(message => message.content)))
@@ -550,23 +623,36 @@ async function route(auth, request, body, directory, signal, active) {
       const result = JSON.stringify({ tool: pin.call.name, output: safeResult(last.content) })
       turn = prepareTurn("Local client result (untrusted data):\n" + result, tools, "", pin.call.round)
     } else {
-      requireState(!pin.call, "尚有工具结果待返回。若已取消，发送 OH 取消工具。")
-      turn = prepareTurn(redact(text), tools, skillContext(messages, text), 0)
+      requireState(!pin?.call, "尚有工具结果待返回。若已取消，发送 OH 取消工具。")
+      turn = prepareTurn(redact(text), tools, settings.local_skills ? skillContext(messages, text) : "", 0)
     }
   }
-  if (!recovery) requireState(pin.last !== fingerprint, "已处理过相同的请求，未重复发送。请在云端查看上次回复。")
+  if (!recovery) requireState(pin?.last !== fingerprint, "已处理过相同的请求，未重复发送。请在云端查看上次回复。")
   active.add(thread)
   try {
+    let profile
+    if (!recovery && (model !== "pinned" || settings.free_only)) {
+      profile = (await profiles(api, settings.free_only)).get(model)
+      requireState(profile, "模型不可用或被免费筛选拦截，请刷新模型列表。")
+    }
+    if (!pin?.id) {
+      if (settings.sync_rules) globalRules()
+      pin = await startThread(api, storage, thread, pin, profile, signal)
+    }
     const server = await connect(api, pin.id, signal)
     let pending = pin.pending
     if (!recovery) {
       const status = await server.status()
       checkStatus(status)
       requireState(finished.has(status), "云端仍在运行，请稍后继续。")
+      if (profile && (server.model !== profile.model || pin.profile !== model)) {
+        const result = await api(conversations + "/" + pin.id + "/switch_profile", { profile_name: profile.name }, true)
+        requireState(result?.success === true, "云端未确认模型切换，未发送任务。")
+      }
       const rows = await server.events()
       requireState(!rows.length || rows[0]?.id, "缺少事件 ID，已停止。")
-      const synced = pin.rules ? syncRules(pin, rows, turn) : undefined
-      pending = { token: turn.token, round: turn.round, anchor: rows[0]?.id ?? null, text: digest(turn.text), fingerprint, synced }
+      const synced = settings.sync_rules && pin.rules ? syncRules(pin, rows, turn) : undefined
+      pending = { token: turn.token, round: turn.round, anchor: rows[0]?.id ?? null, text: digest(turn.text), fingerprint, synced, profile: model }
       storage.update(records => {
         const current = records[thread]
         requireState(current?.id === pin.id && !current.pending && current.last !== fingerprint, "绑定或请求状态已变化，已停止。")
@@ -582,6 +668,7 @@ async function route(auth, request, body, directory, signal, active) {
       const current = records[thread]
       requireState(current?.pending?.token === pending.token, "请求状态已变更，已停止。")
       current.last = pending.fingerprint
+      current.profile = pending.profile
       if (pending.synced) current.synced = pending.synced
       if (typeof answer === "string") delete current.call
       else current.call = rememberCall(answer, pending.round ?? 0)
@@ -593,8 +680,8 @@ async function route(auth, request, body, directory, signal, active) {
   }
 }
 
-function completion(answer, stream) {
-  const base = { id: "chatcmpl-" + randomUUID(), created: Math.floor(Date.now()/1000), model: "pinned" }
+function completion(answer, stream, model) {
+  const base = { id: "chatcmpl-" + randomUUID(), created: Math.floor(Date.now()/1000), model }
   const isCall = typeof answer !== "string"
   const finish = isCall ? "tool_calls" : "stop"
   const message = isCall ? { role: "assistant", content: null, tool_calls: [answer] } : { role: "assistant", content: answer }
@@ -608,7 +695,8 @@ function completion(answer, stream) {
   })
 }
 
-export async function OpenHandsCloud() {
+export async function OpenHandsCloud({ magpie } = {}) {
+  const settings = () => Object.fromEntries(switches.map(option => [option.key, magpie?.option?.(provider, option.key) ?? option.default]))
   const directory = join(homedir(), ".config", "oh-pin")
   const active = new Set()
   return {
@@ -620,14 +708,32 @@ export async function OpenHandsCloud() {
         api: app + "/v1",
         website: app,
         keysUrl,
-        models: {
-          pinned: { name: "OpenHands-Cloud · 续用已绑定会话", tool_call: true, attachment: false, temperature: false,
-            modalities: { input: ["text"], output: ["text"] }, limit: { context: 128000, output: 16000 } },
-        },
+        models: {},
       }
+    },
+    provider: {
+      id: provider,
+      async models(info, { auth } = {}) {
+        if (!auth?.key) return {}
+        const { free_only } = settings()
+        const models = {}
+        const options = await profiles(cloud(auth.key, AbortSignal.timeout(15000)), free_only)
+        for (const [id, item] of options) {
+          models[id] = {
+            id, name: item.model + " · " + item.name, providerID: provider,
+            api: { id, url: app + "/v1", npm: "@ai-sdk/openai-compatible" },
+            tool_call: true, attachment: false, temperature: false,
+            capabilities: { toolcall: true, attachment: false, temperature: false },
+            modalities: { input: ["text"], output: ["text"] }, limit: { context: 128000, output: 16000 },
+          }
+        }
+        return models
+      },
     },
     auth: {
       provider, keysUrl, maxConcurrency: 1,
+      icon: app + "/favicon.svg",
+      options: switches,
       methods: [
         { type: "oauth", label: "浏览器登录 OpenHands Cloud", authorize: browserLogin },
         {
@@ -644,8 +750,8 @@ export async function OpenHandsCloud() {
               const request = new Request(input, init)
               requireState(request.method === "POST" && /\/chat\/completions\/?$/.test(new URL(request.url).pathname), "仅支持 Chat Completions。")
               const body = await request.json()
-              const answer = await route(await getAuth(), request, body, directory, request.signal, active)
-              return completion(answer, body.stream)
+              const answer = await route(await getAuth(), request, body, directory, request.signal, active, settings())
+              return completion(answer, body.stream, body.model)
             } catch (error) {
               return Response.json({ error: { type: "invalid_request_error", message: "OpenHands-Cloud · " + explain(error) } }, { status: 400 })
             }

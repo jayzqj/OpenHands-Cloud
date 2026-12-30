@@ -14,5 +14,5 @@ if errorlevel 1 (
   exit /b 1
 )
 echo OpenHands-Cloud added. Keep this folder in place.
-echo Sign in to OpenHands-Cloud in Magpie, then pick openhands-cloud/pinned.
+echo Sign in to OpenHands-Cloud in Magpie, refresh models, then select a saved Cloud model.
 pause
