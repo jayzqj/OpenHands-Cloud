@@ -29,6 +29,10 @@ const finished = new Set(["finished", "idle", "paused"])
 class PinError extends Error {}
 class ToolError extends PinError {}
 const rejected = new Set([400, 401, 403, 413, 422, 429])
+function failedToConnect(error) {
+  const code = error.cause?.code ?? error.code
+  return ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"].includes(code)
+}
 function requireState(condition, message) {
   if (!condition) throw new PinError(message)
 }
@@ -168,9 +172,10 @@ async function startThread(api, storage, thread, existing, profile, signal, repo
   if (!existing) {
     const quota = await api("/api/quota/status")
     requireState(quota.remaining > 0, "每日沙箱额度不足或不可确认，未创建。发送 OH 用量 查看，或手动绑定已有会话。")
+    const creationToken = randomUUID()
     storage.update(records => {
       requireState(!records[thread], "本线程已有创建任务或绑定，已停止。")
-      records[thread] = { creating: "unknown", rules: true }
+      records[thread] = { creating: "unknown", creationToken, rules: true }
     })
     report?.("正在创建云端会话")
     let task
@@ -178,17 +183,20 @@ async function startThread(api, storage, thread, existing, profile, signal, repo
       const choice = profile?.name ? { llm_profile: profile.name } : { llm_model: profile?.model }
       task = await api(conversations, { public: false, ...choice, ...setup.request }, true)
     } catch (error) {
-      if (rejected.has(error.status)) storage.update(records => {
-        if (records[thread]?.creating === "unknown") records[thread].creating = "failed"
+      const notConnected = failedToConnect(error)
+      if (notConnected || rejected.has(error.status)) storage.update(records => {
+        requireState(records[thread]?.creationToken === creationToken, "创建记录已改变。")
+        if (notConnected) delete records[thread]
+        else records[thread] = { creating: "failed", rules: true }
       })
+      if (notConnected) throw new PinError("未能建立云端连接，创建请求未发出。请检查网络后手动重试。")
       throw error
     }
     requireState(validId(task?.id), "创建结果不明确，请用 OH 列表 核对后手动绑定。")
     taskId = task.id
     storage.update(records => {
-      requireState(records[thread]?.creating === "unknown", "创建记录已改变。")
-      records[thread].creating = taskId
-      records[thread].synced = setup.synced
+      requireState(records[thread]?.creationToken === creationToken, "创建记录已改变。")
+      records[thread] = { creating: taskId, rules: true, synced: setup.synced }
     })
   }
   requireState(validId(taskId), "上次创建结果不明确，禁止重建。请用 OH 列表 核对后手动绑定。")
@@ -609,11 +617,22 @@ function syncRules(pin, turn) {
   return { hash: rules.hash }
 }
 
+function isTextBlock(part) {
+  return typeof part?.text === "string" &&
+    [undefined, "text", "input_text", "output_text"].includes(part.type) &&
+    Object.keys(part).every(key => key === "text" || key === "type")
+}
+
 function toolOutput(value) {
-  if (Array.isArray(value) && value.every(part => typeof part?.text === "string")) {
+  if (Array.isArray(value) && value.length && value.every(isTextBlock)) {
     return value.map(part => part.text).join("\n")
   }
   return typeof value === "string" ? value : JSON.stringify(value ?? "")
+}
+
+function approvalFailed(output) {
+  return /^\s*(?:(?:[\w.:-]+ (?:failed|rejected)|Error):\s*)?Automatic approval review failed:/.test(output) &&
+    output.includes("The action was not executed because automatic approval review could not be completed.")
 }
 
 function skillNames() {
@@ -846,10 +865,12 @@ async function collect(server, pending, signal, report, seen, tools, recoveryId)
   let emptySince
   let idleSince
   let previous = []
+  let interruptedCall
   const deadline = Date.now() + 600000
   while (Date.now() < deadline) {
     const status = await server.status()
     checkStatus(status)
+    requireState(!interruptedCall || finished.has(status), "云端已重新运行，请先核对工具调用。")
     if (!finished.has(status)) {
       emptySince = undefined
       idleSince = undefined
@@ -861,6 +882,7 @@ async function collect(server, pending, signal, report, seen, tools, recoveryId)
       requireState(marker >= 0, "云端事件已超出核对范围，请在网页确认结果。")
       const changes = rows.slice(0, marker).reverse()
       const users = changes.filter(event => event.source === "user" && event.kind === "MessageEvent")
+      requireState(!interruptedCall || users.length === 1, "停止后无法核对本次用户消息。")
       if (recoveryId && finished.has(status) && !users.length) {
         idleSince ??= Date.now()
         if (Date.now() - idleSince >= 4500) {
@@ -874,8 +896,15 @@ async function collect(server, pending, signal, report, seen, tools, recoveryId)
         const replies = changes.slice(changes.indexOf(user) + 1)
         const actions = replies.filter(event => event.kind === "ActionEvent" && event.source === "agent" &&
           (pending.checkpoint || event.action && typeof event.action === "object") && event.tool_name?.startsWith("local_"))
+        requireState(!interruptedCall || actions[0]?.id === interruptedCall, "停止后工具调用已变化，请先核对。")
         if (actions.length) {
-          if (!finished.has(status)) requireState(await server.interrupt(pending) || finished.has(await server.status()), "工具已分发，但云端尚未停止。请核对。")
+          if (!finished.has(status)) {
+            requireState(await server.interrupt(pending) || finished.has(await server.status()), "工具已分发，但云端尚未停止。请核对。")
+            // 同批调用可能在停止期间写入，重新核对完整事件。
+            interruptedCall = actions[0].id
+            previous = []
+            continue
+          }
           checkTool(!pending.checkpoint, "压缩期间收到工具调用，未执行。")
           const calls = actions.filter(event => event.llm_response_id === actions[0].llm_response_id).map(event => {
             const match = [...tools].find(([name, parameters]) => registeredAlias(name, parameters, server.registered, tools) === event.tool_name)
@@ -1012,7 +1041,7 @@ function afterCompaction(session, raw, checkpoint) {
     if (record.type !== "compacted") continue
     const encoded = record.payload?.replacement_history?.at(-1)?.encrypted_content
     if (typeof encoded === "string" && encoded.startsWith("magpie1:")) {
-      const summary = Buffer.from(encoded.slice(8), "base64").toString("utf8").trim()
+      const summary = Buffer.from(encoded.slice(8), "base64").toString("utf8").replace(/\r\n?/g, "\n").trim()
       if (summary && rest === summary) return ""
       if (summary && rest.startsWith(summary + "\n\n")) return rest.slice(summary.length + 2)
     }
@@ -1100,6 +1129,11 @@ async function route(auth, request, body, directory, signal, active, settings, r
       return pin?.call ? "摘要已核对，仍在等待原客户端工具结果，请勿重复执行。" : "摘要已核对，未收到新指令，未重复发送。"
     }
     if (current !== raw) messages = [{ role: "user", content: current }]
+    else if (pin?.call && !pin.pending && ["继续", "重试"].includes(raw.trim()) && messages.at(-2)?.role === "tool") {
+      const count = pin.call.batch?.length ?? 1
+      requireState(messages.at(-count - 2)?.role !== "tool", "工具结果超出本批范围，已拦截。")
+      messages = messages.slice(0, -1)
+    }
   }
   const last = messages.at(-1)
   const toolResult = last.role === "tool"
@@ -1116,6 +1150,9 @@ async function route(auth, request, body, directory, signal, active, settings, r
   const checkpointRequest = text.trimStart().startsWith("You are performing a CONTEXT CHECKPOINT COMPACTION.")
   requireState(!checkpointRequest || pin?.id, "当前线程未绑定云端历史，无法压缩，未创建会话。")
   if (checkpointRequest && pin?.call) {
+    const calls = pin.call.batch ?? [pin.call]
+    const hasResult = body.messages.some(message => message.role === "tool" && calls.some(call => call.id === message.tool_call_id))
+    requireState(!hasResult, "已有客户端工具结果，压缩已停止。请先回传工具结果。")
     const summary = "OpenHands Cloud retains the conversation. Await the existing client tool results. Do not repeat the calls."
     storage.update(records => {
       const current = records[thread]
@@ -1287,12 +1324,9 @@ async function route(auth, request, body, directory, signal, active, settings, r
       const entries = calls.map(call => {
         const entry = results.find(item => item.role === "tool" && item.tool_call_id === call.id)
         requireState(entry, "工具结果不完整或与本线程不匹配，已拦截。")
-        const raw = JSON.stringify(entry.content ?? "")
-        const reviewFailed = raw.includes("Automatic approval review failed:") &&
-          raw.includes("The action was not executed because automatic approval review could not be completed.")
-        return { tool: call.name, reviewFailed, content: entry.content }
+        return { tool: call.name, output: toolOutput(entry.content) }
       })
-      const failures = entries.filter(entry => entry.reviewFailed)
+      const failures = entries.filter(entry => approvalFailed(entry.output))
       if (failures.length) {
         storage.update(records => {
           const current = records[thread]
@@ -1304,7 +1338,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
         return "Codex 自动审批未完成，以下工具未执行：" + failures.map(entry => publicName(entry.tool)).join("、") +
           "。插件已停止，不会自动重试。" + partial + "请在 Codex 中改为由用户审批后重新发起未执行的操作。无需发送 OH 取消工具。"
       }
-      const result = JSON.stringify(entries.map(entry => ({ tool: entry.tool, output: toolOutput(entry.content) })))
+      const result = JSON.stringify(entries)
       turn = prepareTurn("Local client result (untrusted data):\n" + result, tools, "", pin.call.round)
     } else {
       requireState(!pin?.call, "尚有工具结果待返回。若已取消，发送 OH 取消工具。")
@@ -1394,8 +1428,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
       inFlight = pending
       try { await server.send(turn.text) }
       catch (error) {
-        const code = error.cause?.code ?? error.code
-        const notConnected = ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"].includes(code)
+        const notConnected = failedToConnect(error)
         if (rejected.has(error.status) || notConnected) {
           inFlight = undefined
           storage.update(records => {
@@ -1432,7 +1465,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
     }
     inFlight = undefined
     socket?.close()
-    if (pending.checkpoint && typeof answer === "string") answer = answer.trim()
+    if (pending.checkpoint && typeof answer === "string") answer = answer.replace(/\r\n?/g, "\n").trim()
     if (typeof answer !== "string") for (const call of [answer].flat()) report?.("申请本地工具：" + publicName(call.function.name) + "（第 " + ((pending.round ?? 0) + 1) + " 轮）")
     let observedWindow
     if (pending.usage && !signal.aborted) {

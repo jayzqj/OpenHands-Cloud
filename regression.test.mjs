@@ -26,7 +26,10 @@ const session = "12345678-1234-4234-8234-123456789abc"
 const history = []
 const submitted = []
 let rejection, answer, alias, creation
+let creationAttempts = 0
 let registered, rawArguments
+let batchCall = false
+let running = false, interrupts = 0
 let usage, historyAvailable = true
 const tool = {
   type: "function",
@@ -55,13 +58,22 @@ try {
     if (path.endsWith("/start-tasks")) return reply([])
     if (path.endsWith("/app-conversations")) {
       if (init.method === "POST") {
+        creationAttempts++
+        if (typeof rejection === "string") throw new TypeError("fetch failed", { cause: { code: rejection } })
+        if (rejection) return new Response(null, { status: rejection })
         creation = JSON.parse(init.body)
         return reply({ id: task })
       }
       return reply([{ id, llm_model: "openhands/demo", metrics: { accumulated_token_usage: usage }, sandbox_id: "test", sandbox_status: "RUNNING", session_api_key: "fixture",
         conversation_url: "https://test.all-hands.dev/api/conversations/" + id }])
     }
-    if (path.endsWith(id)) return reply({ id, execution_status: "finished", available_efforts: ["low"],
+    if (path.endsWith("/interrupt")) {
+      interrupts++
+      running = false
+      history.unshift({ ...history[0], id: "second" + submitted.length, tool_call: { arguments: '{"query":"second"}' } })
+      return reply({})
+    }
+    if (path.endsWith(id)) return reply({ id, execution_status: running ? "running" : "finished", available_efforts: ["low"],
       client_tools: alias ? [{ name: alias, parameters: registered }] : [] })
     if (path.endsWith("/events/search")) return reply({ items: history })
     if (path.endsWith("/events")) {
@@ -72,6 +84,10 @@ try {
       history.unshift({ id: "user" + submitted.length, source: "user", kind: "MessageEvent", llm_message: { content } })
       if (alias) history.unshift({ id: "call" + submitted.length, source: "agent", kind: "ActionEvent", tool_name: alias, action: answer, tool_call: { arguments: rawArguments } })
       else if (answer) history.unshift({ id: "agent" + submitted.length, source: "agent", kind: "MessageEvent", llm_message: { content: answer } })
+      if (batchCall) {
+        running = true
+        history[0].llm_response_id = "batch-turn"
+      }
       return reply({})
     }
     throw Error("Unexpected request")
@@ -183,11 +199,12 @@ try {
   answer += "\n/workspace/demo.html"
   const compact = "You are performing a CONTEXT CHECKPOINT COMPACTION. Test"
   const summaryText = answer
-  answer = "\n\n" + summaryText + "\n"
+  answer = "\n\n" + summaryText.replaceAll("\n", "\r\n") + "\n"
   assert.equal(await ask(compact), summaryText)
   answer = summaryText
-  const merged = "old input\n\nAnother language model started to solve this problem and produced a summary of its thinking process. " +
-    "use the information in this summary to assist with your own analysis:\n" + answer
+  const prefix = "old input\n\nAnother language model started to solve this problem and produced a summary of its thinking process. " +
+    "use the information in this summary to assist with your own analysis:\n"
+  const merged = prefix + answer
   answer = "done"
   const before = submitted.length
   assert.match(await ask(merged), /未收到新指令/)
@@ -200,12 +217,19 @@ try {
   assert.equal((await follow.json()).usage.total_tokens, 12345)
   assert.equal(submitted.at(-1), "new request")
   await ask(merged + "tampered\n\nnew request", 400)
+  const fallback = "first\r\nsecond"
+  const encrypted_content = "magpie1:" + Buffer.from(fallback).toString("base64")
+  writeFileSync(log, JSON.stringify({ type: "compacted", payload: { replacement_history: [{ encrypted_content }] } }))
+  await ask(prefix + fallback + "\r\n\r\nfallback follow-up")
+  assert.equal(submitted.at(-1), "fallback follow-up")
+  await ask(prefix + fallback + "tampered\n\nnext", 400)
   await ask(merged + "\n\n# AGENTS.md instructions\nprivate", 400)
   historyAvailable = false
   assert.equal((await limits("fixture"))[0].limit.context, 512000)
   assert.equal((await limits("other"))[0].limit.context, 128000)
   usage = undefined
-  for (rejection of ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"]) {
+  const connectionFailures = ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"]
+  for (rejection of connectionFailures) {
     assert.match(await ask("offline", 400), /未能建立/)
     assert(!pin().pending)
   }
@@ -225,7 +249,23 @@ try {
     assert.equal(Boolean(pin().pending), rejection >= 500)
     if (rejection >= 500) await ask("OH 确认清除 " + id)
   }
-  rejection = undefined
+  for (const failure of [...connectionFailures, "ECONNRESET", 500, 503]) {
+    const thread = "create-" + failure
+    const before = creationAttempts
+    rejection = failure
+    const message = await ask("start", 400, {}, thread)
+    assert.equal(creationAttempts, before + 1)
+    rejection = undefined
+    const retry = await ask("start", 400, {}, thread)
+    if (connectionFailures.includes(failure)) {
+      assert.match(message, /未发出.*重试/)
+      assert.equal(creationAttempts, before + 2)
+      assert.match(await ask("OH 状态", 200, {}, thread), new RegExp(task))
+    } else {
+      assert.match(retry, /禁止重建/)
+      assert.equal(creationAttempts, before + 1)
+    }
+  }
   await ask("start", 400, { tools }, "lost")
   assert.match(await ask("OH 状态", 200, {}, "lost"), new RegExp(task))
   await ask("OH 放弃创建 " + id, 400, {}, "lost")
@@ -258,6 +298,27 @@ try {
   await ask("renamed", 200, { tools: renamed })
   assert.equal(pin().call?.name, "lookup")
   await ask("OH 取消工具")
+  const approvalFailure = "Automatic approval review failed: unavailable\nThe action was not executed because automatic approval review could not be completed."
+  batchCall = true
+  await ask("batch", 200, { tools: renamed })
+  batchCall = false
+  assert.equal(interrupts, 1)
+  const batch = pin().call.batch
+  assert.equal(batch.length, 2)
+  const beforeBatch = submitted.length
+  const results = [
+    { role: "tool", tool_call_id: batch[0].id, content: "done" },
+    { role: "tool", tool_call_id: batch[1].id, content: [{ type: "text", text: approvalFailure }] },
+  ]
+  const retryMessage = { role: "user", content: "重试" }
+  for (const invalid of [[results[0]], [results[0], results[0]], [results[0], ...results], [results[0], retryMessage, results[1]]]) {
+    await ask("invalid batch", 400, { tools: renamed, messages: [...invalid, retryMessage] })
+    assert.deepEqual(pin().call.batch, batch)
+  }
+  const partial = await ask("batch results", 200, { tools: renamed, messages: [...results, retryMessage] })
+  assert.match(partial, /同批其他工具可能已执行/)
+  assert.equal(submitted.length, beforeBatch)
+  assert(!pin().call && !pin().pending)
   registered = { ...registered, description: "x".repeat(60) }
   alias = "local_lookup_" + hash(JSON.stringify(["lookup", { ...registered, description: "x".repeat(240) }])).slice(0, 12)
   await ask("truncated description", 200, { tools: renamed })
@@ -350,9 +411,15 @@ try {
   const command = await client.fetch("https://app.all-hands.dev/v1/chat/completions", {
     method: "POST", headers: { "x-magpie-session": session }, body: JSON.stringify({ model: "pinned", ...callBody }),
   })
-  const call = (await command.json()).choices[0].message.tool_calls[0]
+  const assistant = (await command.json()).choices[0].message
+  const call = assistant.tool_calls[0]
   const count = submitted.length
   const waiting = pin().call.id
+  const oldPin = pin()
+  const result = { role: "tool", tool_call_id: call.id, content: "record-72935" }
+  const checkpoint = { role: "user", content: compact }
+  assert.match(await ask("compact with result", 400, { messages: [assistant, result, checkpoint] }), /先回传/)
+  assert.deepEqual(pin(), oldPin)
   assert.match(await ask(compact), /Await the existing/)
   assert.equal(pin().call.id, waiting)
   assert.equal(submitted.length, count)
@@ -360,19 +427,53 @@ try {
   await ask("oversized", 400, { tools, messages: [{ role: "tool", tool_call_id: call.id, content: "large" }] })
   assert.equal(pin().call.id, waiting)
   assert(!pin().pending)
+  rejection = 429
+  await ask("rate limit", 400, { tools, messages: [assistant, result] })
   rejection = undefined
+  const afterLimit = submitted.length
+  const resume = { role: "user", content: "继续" }
+  await ask("wrong id", 400, { tools, messages: [assistant, { ...result, tool_call_id: "wrong" }, resume] })
+  await ask("mixed request", 400, { tools, messages: [assistant, result, { role: "user", content: "继续并写文件" }] })
+  assert.equal(submitted.length, afterLimit)
+  assert.equal(pin().call.id, waiting)
+  await ask("resume", 200, { tools, messages: [assistant, result, resume] })
+  assert.equal(submitted.length, afterLimit + 1)
+  assert.equal(JSON.parse(submitted.at(-1).split("\n")[1])[0].output, result.content)
+  assert(!pin().call && !pin().pending)
+  await ask("duplicate", 400, { tools, messages: [assistant, result] })
+  assert.equal(submitted.length, afterLimit + 1)
   const content = [{type: "text", text: " M docs/AGENTS.md\n?? demo.txt\nDB_TOKEN=sampleSecret"}]
-  await ask("result", 200, { tools, messages: [{ role: "tool", tool_call_id: call.id, content }] })
+  await lookupResult(content)
   assert.match(submitted.at(-1), /demo\.txt/)
   assert(submitted.at(-1).includes("sampleSecret"))
   const long = "abcd".repeat(51200)
-  for (const output of ["AGENTS.md\nsrc\nLICENSE", " AGENTS.md | 2 +-", "AGENTS.md\nprivate instructions", "-rw-r--r-- 1 test test 42 Dec 31 AGENTS.md", long]) {
+  async function lookupResult(content) {
     const next = await client.fetch("https://app.all-hands.dev/v1/chat/completions", {
       method: "POST", headers: { "x-magpie-session": session }, body: JSON.stringify({ model: "pinned", ...callBody }),
     })
     const nextCall = (await next.json()).choices[0].message.tool_calls[0]
-    await ask("listing", 200, { tools, messages: [{ role: "tool", tool_call_id: nextCall.id, content: output }] })
-    assert.equal(JSON.parse(submitted.at(-1).split("\n")[1])[0].output, output)
+    return ask("listing", 200, { tools, messages: [{ role: "tool", tool_call_id: nextCall.id, content }] })
+  }
+  const beforeFailure = submitted.length
+  assert.match(await lookupResult(approvalFailure), /自动审批未完成/)
+  assert.equal(submitted.length, beforeFailure)
+  assert(!pin().call && !pin().pending)
+  const rows = [{ id: 42, text: "alpha", score: 0.9 }]
+  const commandLog = "Process exited with code 0\nOutput:\n" + approvalFailure
+  const source = "const example = " + JSON.stringify(approvalFailure)
+  const listing = ["AGENTS.md\nsrc\nLICENSE", " AGENTS.md | 2 +-", "AGENTS.md\nprivate instructions", "-rw-r--r-- 1 test test 42 Dec 31 AGENTS.md", long, commandLog, source]
+  const annotated = [{ type: "text", text: approvalFailure, id: 1 }]
+  for (const [value, expected] of [
+    ...listing.map(text => [text, text]),
+    [[{ type: "text", text: " alpha " }, { text: "beta\n" }], " alpha \nbeta\n"],
+    [rows, JSON.stringify(rows)],
+    [[], "[]"],
+    [annotated, JSON.stringify(annotated)],
+  ]) {
+    const beforeResult = submitted.length
+    await lookupResult(value)
+    assert.equal(submitted.length, beforeResult + 1)
+    assert.equal(JSON.parse(submitted.at(-1).split("\n")[1])[0].output, expected)
   }
   await ask("<permissions>private", 400)
   await ask("const apiKey = process.env.KEY")
