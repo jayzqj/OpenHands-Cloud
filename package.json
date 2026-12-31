@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-openhands-cloud",
-  "version": "0.5.10",
+  "version": "0.5.11",
   "engines": { "node": ">=22" },
   "scripts": { "test": "node regression.test.mjs" },
   "description": "Codex 与 OpenHands Cloud 一对一续聊，支持切换模型、免费筛选、本地技能和 MCP。默认新建云端会话并同步全局规则。",
