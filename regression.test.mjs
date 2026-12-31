@@ -31,6 +31,8 @@ let registered, rawArguments
 let batchCall = false
 let running = false, interrupts = 0
 let usage, historyAvailable = true
+let condenseRequests = 0, onCondense, agentState, pageSize
+let boundModel = "openhands/demo"
 const tool = {
   type: "function",
   function: {
@@ -49,7 +51,11 @@ try {
   globalThis.fetch = async (address, init) => {
     const path = new URL(address).pathname
     if (path.endsWith("/settings/profiles")) return reply({ profiles: [{ name: "main", model: "openhands/demo" }] })
-    if (path.endsWith("/config/models/search")) return reply({ items: [{ provider: "openhands", name: "other" }] })
+    if (path.endsWith("/config/models/search")) return reply({ items: [
+      { provider: "openhands", name: "other" },
+      { provider: "openhands", name: "demo", free: true },
+      { provider: "openhands", name: "paid", free: false },
+    ] })
     if (path.endsWith("/app-conversations/search")) {
       if (!historyAvailable) return new Response(null, { status: 403 })
       return reply({ items: [{ llm_model: "openhands/demo", metrics: { accumulated_token_usage: usage } }] })
@@ -64,7 +70,7 @@ try {
         creation = JSON.parse(init.body)
         return reply({ id: task })
       }
-      return reply([{ id, llm_model: "openhands/demo", metrics: { accumulated_token_usage: usage }, sandbox_id: "test", sandbox_status: "RUNNING", session_api_key: "fixture",
+      return reply([{ id, llm_model: boundModel, metrics: { accumulated_token_usage: usage }, sandbox_id: "test", sandbox_status: "RUNNING", session_api_key: "fixture",
         conversation_url: "https://test.all-hands.dev/api/conversations/" + id }])
     }
     if (path.endsWith("/interrupt")) {
@@ -73,9 +79,22 @@ try {
       history.unshift({ ...history[0], id: "second" + submitted.length, tool_call: { arguments: '{"query":"second"}' } })
       return reply({})
     }
-    if (path.endsWith(id)) return reply({ id, execution_status: running ? "running" : "finished", available_efforts: ["low"],
+    if (path.endsWith("/condense")) {
+      condenseRequests++
+      assert.equal(path, "/api/conversations/" + id + "/condense")
+      assert.equal(init.method, "POST")
+      assert.equal(init.body, undefined)
+      assert.equal(init.headers["X-Session-API-Key"], "fixture")
+      return onCondense ? onCondense() : new Response(null, { status: 404 })
+    }
+    if (path.endsWith(id)) return reply({ id, ...agentState, execution_status: running ? "running" : "finished", available_efforts: ["low"],
       client_tools: alias ? [{ name: alias, parameters: registered }] : [] })
-    if (path.endsWith("/events/search")) return reply({ items: history })
+    if (path.endsWith("/events/search")) {
+      if (!pageSize) return reply({ items: history })
+      const start = Number(new URL(address).searchParams.get("page_id"))
+      const end = start + pageSize
+      return reply({ items: history.slice(start, end), next_page_id: end < history.length ? String(end) : null })
+    }
     if (path.endsWith("/events")) {
       const content = JSON.parse(init.body).content
       submitted.push(content[0].text)
@@ -201,6 +220,8 @@ try {
   const summaryText = answer
   answer = "\n\n" + summaryText.replaceAll("\n", "\r\n") + "\n"
   assert.equal(await ask(compact), summaryText)
+  assert.equal(condenseRequests, 1)
+  assert.equal(submitted.at(-1), compact)
   answer = summaryText
   const prefix = "old input\n\nAnother language model started to solve this problem and produced a summary of its thinking process. " +
     "use the information in this summary to assist with your own analysis:\n"
@@ -227,6 +248,150 @@ try {
   historyAvailable = false
   assert.equal((await limits("fixture"))[0].limit.context, 512000)
   assert.equal((await limits("other"))[0].limit.context, 128000)
+  async function nativeCheckpointTests() {
+    const before = submitted.length
+    const original = pin()
+    const message = (id, source, content) => ({ id, kind: "MessageEvent", source, llm_message: { content } })
+    const condensation = (id, summary, forgotten_event_ids) => ({ id, kind: "Condensation", summary, forgotten_event_ids, summary_offset: 2 })
+    history.unshift(
+      message("oversize", "user", "private".repeat(2000)),
+      { id: "finish", source: "agent", kind: "ActionEvent", action: { kind: "FinishAction", message: "完成", thought: "private" } },
+      message("result", "user", "Local client result (untrusted data):\nprivate"),
+      message("relay", "agent", '{"relay":"private","arguments":{}}'),
+      message("reply", "agent", [{ type: "thinking", text: "private" }, { type: "text", text: "已核对" }]),
+      message("question", "user", "运单 72935\n\nSelected local skill: private\n\nLocal client protocol. private"),
+      message("prefs", "user", "装箱规则\n\n[本地用户偏好，private]"),
+      message("system", "system", "private"),
+      { id: "observation", kind: "ObservationEvent", source: "agent", observation: { content: "private" } },
+      condensation("older", "private", ["removed"]),
+      message("removed", "user", "private"),
+      message("earlier", "user", "private"),
+    )
+    pageSize = 1
+    const bucket = per_turn_token => ({ accumulated_token_usage: { model: "openhands/demo", per_turn_token, completion_tokens: 30 } })
+    agentState = {
+      agent: { llm: { model: "openhands/demo", usage_id: "agent:test" } },
+      stats: { usage_to_metrics: { "condenser:test": bucket(1279), "agent:test": bucket(30572) } },
+    }
+    onCondense = () => {
+      history.unshift(condensation("new", "摘要\r\n原文", ["earlier"]), { id: "request", kind: "CondensationRequest" })
+      return reply({ success: true })
+    }
+    const send = async text => {
+      const response = await client.fetch("https://app.all-hands.dev/v1/chat/completions", {
+        method: "POST", headers: { "x-magpie-session": session },
+        body: JSON.stringify({ model: "pinned", messages: [{ role: "user", content: text }], tools }),
+      })
+      assert.equal(response.status, 200)
+      return response.json()
+    }
+    running = true
+    await ask(compact + " busy", 400)
+    running = false
+    assert.equal(condenseRequests, 1)
+    const response = await send(compact + " native")
+    const handoff = response.choices[0].message.content
+    assert.equal(handoff, "摘要\n原文\n\n近期对话记录：\n用户：装箱规则\n\n用户：运单 72935\n\n助手：已核对\n\n助手：完成")
+    assert.equal(response.usage, undefined)
+    assert.equal(condenseRequests, 2)
+    assert.equal(submitted.length, before)
+    assert.equal(pin().id, original.id)
+    assert.deepEqual(pin().checkpoint, { length: handoff.length, hash: hash(handoff) })
+    assert(!JSON.stringify(pin()).includes("72935"))
+    await ask(prefix + handoff + "tampered\n\nnext", 400)
+    agentState.stats.usage_to_metrics["agent:test"] = bucket(22150)
+    assert.equal((await send(prefix + handoff + "\n\nnext")).usage.total_tokens, 22150)
+    assert.equal(submitted.at(-1).split("\n")[0], "next")
+    assert(!submitted.at(-1).includes("72935"))
+    agentState = pageSize = undefined
+    const saved = pin().checkpoint
+    onCondense = () => reply({ success: true })
+    const retry = compact + " delayed"
+    assert.match(await ask(retry, 400), /OH 取回/)
+    assert(pin().pending.condense)
+    assert.deepEqual(pin().checkpoint, saved)
+    await ask("blocked", 400)
+    history.unshift(condensation("delayed", "延迟摘要", [history[0].id]))
+    assert.equal(await ask(retry), "延迟摘要")
+    assert.equal(condenseRequests, 3)
+    assert(!pin().pending)
+    onCondense = () => {
+      history.unshift(condensation("timeout", "已完成摘要", [history[0].id]))
+      throw new DOMException("timeout", "TimeoutError")
+    }
+    assert.equal(await ask(compact + " timeout"), "已完成摘要")
+    onCondense = () => new Response(null, { status: 503 })
+    await ask(compact + " unknown", 400)
+    history.unshift(condensation("recover", "取回摘要", [history[0].id]))
+    const freePlugin = await OpenHandsCloud({ magpie: { option: (_, key) => key === "free_only" } })
+    const freeClient = await freePlugin.auth.loader(async () => ({ key: "fixture", metadata: { userId: "fixture" } }))
+    async function freeRequest(text, model, status) {
+      const response = await freeClient.fetch("https://app.all-hands.dev/v1/chat/completions", {
+        method: "POST", headers: { "x-magpie-session": session },
+        body: JSON.stringify({ model, messages: [{ role: "user", content: text }] }),
+      })
+      assert.equal(response.status, status)
+      const body = await response.json()
+      return body.error?.message ?? body.choices[0].message.content
+    }
+    boundModel = "openhands/paid"
+    assert.equal(await freeRequest("OH 取回", "catalog-paid", 200), "取回摘要")
+    assert.match(await freeRequest(compact, "catalog-paid", 400), /免费筛选/)
+    assert.match(await freeRequest(compact, "catalog-demo", 400), /会话的模型未列为免费/)
+    boundModel = "openhands/demo"
+    const paid = { llm: { model: "openhands/paid" } }
+    agentState = { agent: paid }
+    assert.match(await freeRequest(compact, "catalog-demo", 400), /会话的模型未列为免费/)
+    agentState = { agent: { condenser: { condensers: [paid] } } }
+    assert.match(await freeRequest(compact, "catalog-demo", 400), /压缩器模型未列为免费/)
+    assert.equal(condenseRequests, 5)
+    assert(!pin().pending)
+    agentState = undefined
+    onCondense = () => {
+      agentState = { agent: { condenser: paid } }
+      return new Response(null, { status: 405 })
+    }
+    assert.match(await freeRequest(compact, "catalog-demo", 400), /压缩器模型未列为免费/)
+    assert(!pin().pending)
+    agentState = undefined
+    onCondense = () => {
+      boundModel = "openhands/paid"
+      return new Response(null, { status: 404 })
+    }
+    assert.match(await freeRequest(compact, "catalog-demo", 400), /会话的模型未列为免费/)
+    assert(!pin().pending)
+    boundModel = "openhands/demo"
+    agentState = { agent: { llm: { model: boundModel }, condenser: { llm: { model: boundModel } } } }
+    onCondense = () => {
+      history.unshift(condensation("free", "免费摘要", [history[0].id]))
+      return reply({ success: true })
+    }
+    assert.equal(await freeRequest(compact + " free", "catalog-demo", 200), "免费摘要")
+    agentState = undefined
+    onCondense = () => {
+      history.unshift(condensation("empty", "  ", [history[0].id]))
+      return reply({ success: true })
+    }
+    await ask(compact + " empty", 400)
+    assert.equal(pin().checkpoint.hash, hash("免费摘要"))
+    await ask("OH 确认清除 " + id)
+    onCondense = () => {
+      history.unshift(condensation("raced", "其他摘要", [history[0].id]), message("other", "user", "other request"))
+      return reply({ success: true })
+    }
+    assert.match(await ask(compact + " race", 400), /其他操作/)
+    assert.equal(pin().checkpoint.hash, hash("免费摘要"))
+    await ask("OH 确认清除 " + id)
+    onCondense = () => new Response(null, { status: 409 })
+    await ask(compact + " conflict", 400)
+    assert(!pin().pending)
+    assert.equal(submitted.length, before + 1)
+    onCondense = () => Response.json({ detail: "Cannot condense conversation: No condenser configured" }, { status: 409 })
+    await freeRequest(compact + " unsupported", "catalog-demo", 200)
+    assert.equal(submitted.at(-1), compact + " unsupported")
+    onCondense = undefined
+  }
+  await nativeCheckpointTests()
   usage = undefined
   const connectionFailures = ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"]
   for (rejection of connectionFailures) {
@@ -236,6 +401,8 @@ try {
   rejection = "ECONNRESET"
   await ask("uncertain", 400)
   const pendingToken = pin().pending.token
+  await ask(compact + " pending", 400)
+  assert.equal(pin().pending.token, pendingToken)
   const attempts = submitted.length
   assert.match(await ask("again", 400), /OH 取回/)
   const recoveryStart = performance.now()
@@ -416,11 +583,13 @@ try {
   const count = submitted.length
   const waiting = pin().call.id
   const oldPin = pin()
+  const beforeWaiting = condenseRequests
   const result = { role: "tool", tool_call_id: call.id, content: "record-72935" }
   const checkpoint = { role: "user", content: compact }
   assert.match(await ask("compact with result", 400, { messages: [assistant, result, checkpoint] }), /先回传/)
   assert.deepEqual(pin(), oldPin)
   assert.match(await ask(compact), /Await the existing/)
+  assert.equal(condenseRequests, beforeWaiting)
   assert.equal(pin().call.id, waiting)
   assert.equal(submitted.length, count)
   rejection = 413
@@ -510,7 +679,7 @@ try {
   answer = ""
   assert.match(await ask("empty"), /没有文字/)
   assert(!pin().pending)
-  console.log("PASS: rejection recovery, abandoned tasks, invalid tools, schema, privacy, links, stale locks, effort and empty reply")
+  console.log("PASS: native and legacy compaction, free-only checks, recovery, tools, schema, privacy, links, locks, effort and empty reply")
 } finally {
   globalThis.fetch = originalFetch
   for (const key of ["HOME", "USERPROFILE", "CODEX_HOME"]) {

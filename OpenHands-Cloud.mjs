@@ -25,6 +25,7 @@ const switches = [
   { key: "local_skills", label: "允许按需加载本地技能", default: true, description: "将显式选中的技能文本发往云端，不上传整个技能目录。" },
 ]
 const finished = new Set(["finished", "idle", "paused"])
+const recentEventLimit = 64
 
 class PinError extends Error {}
 class ToolError extends PinError {}
@@ -66,7 +67,14 @@ async function requestJson(url, headers, signal, body, readReply, method) {
   })
   const status = response.status
   if (!response.ok) {
-    await response.body?.cancel()
+    if (status === 409 && url.endsWith("/condense")) {
+      const error = await response.json().catch(() => null)
+      const reason = error?.detail ?? error?.message
+      if (typeof reason === "string" && /No condenser configured|does not handle condensation requests/i.test(reason)) {
+        throw Object.assign(new PinError("云端未配置主动压缩。"), { status, unsupported: true })
+      }
+    }
+    if (!response.bodyUsed) await response.body?.cancel()
     const reason = {
       401: "认证失效，请检查 OpenHands Cloud 登录或沙箱状态",
       403: "访问被拒绝，请检查账号和会话权限",
@@ -364,6 +372,12 @@ async function detail(api, id) {
   return state
 }
 
+function checkFreeCondenser(condenser, freeModels) {
+  const model = condenser?.llm?.model ?? condenser?.model
+  if (model) requireState(freeModels.has(model), "云端压缩器模型未列为免费，已停止压缩。")
+  for (const child of condenser?.condensers ?? []) checkFreeCondenser(child, freeModels)
+}
+
 async function connect(api, id, signal, report) {
   let state = await detail(api, id)
   const sandbox = state.sandbox_id
@@ -406,7 +420,7 @@ async function connect(api, id, signal, report) {
         requireState(row.id, "事件缺少标识。")
         rows.set(row.id, row)
       }
-      if (!pending || rows.has(pending.anchor)) break
+      if (!pending || (rows.has(pending.anchor) && (!pending.condense || rows.size >= recentEventLimit))) break
       if (overlap && rows.has(overlap)) {
         for (const row of previous) if (!rows.has(row.id)) rows.set(row.id, row)
         break
@@ -473,6 +487,16 @@ async function connect(api, id, signal, report) {
   }
   const watch = (pending, emit) => watchSession(url, state.session_api_key, pending, emit, signal)
   const send = text => json(base + "/events", auth, signal, { role: "user", content: [{ type: "text", text }], run: true })
+  const condense = async () => {
+    try {
+      await json(base + "/condense", auth, signal, undefined, true, "POST")
+    } catch (error) {
+      if (error.unsupported || [404, 405, 501].includes(error.status)) return false
+      if (rejected.has(error.status) || error.status === 409 || failedToConnect(error) || signal.aborted) throw error
+      // The server may have committed the event even if the response was lost.
+    }
+    return true
+  }
   const download = async path => {
     const response = await fetch(url.origin + "/api/file/download?path=" + encodeURIComponent(path), {
       headers: auth, redirect: "error", credentials: "omit", signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]),
@@ -491,13 +515,29 @@ async function connect(api, id, signal, report) {
     requireState(size > 0 && (length === null || Number(length) === size), "文件为空或传输不完整。")
     return Buffer.concat(chunks, size)
   }
-  return { status, events, send, interrupt, select, effort, watch, download, model: state.llm_model,
+  return { status, events, send, condense, interrupt, select, effort, watch, download, model: state.llm_model,
+    async checkFreeCompression(freeModels, refresh = false) {
+      if (!freeModels) return
+      const bound = refresh ? await detail(api, id) : state
+      requireState(bound.sandbox_id === sandbox, "沙箱已变更，已停止压缩。")
+      const agent = stateInfo?.agent
+      const active = agent?.llm?.model ?? bound.llm_model
+      requireState(freeModels.has(active) && (!bound.llm_model || freeModels.has(bound.llm_model)),
+        "已绑定会话的模型未列为免费，已停止压缩。")
+      checkFreeCondenser(agent?.condenser, freeModels)
+    },
     before: state.metrics?.accumulated_token_usage ?? {},
     get currentUsage() {
-      const active = stateInfo?.agent?.llm?.model
-      const matches = Object.values(stateInfo?.stats?.usage_to_metrics ?? {}).map(item => item?.accumulated_token_usage)
-        .filter(item => active && item?.model === active && positiveCount(item.per_turn_token))
-      return matches.length === 1 ? matches[0] : undefined
+      const llm = stateInfo?.agent?.llm
+      const active = llm?.model ?? state.llm_model
+      const matches = Object.entries(stateInfo?.stats?.usage_to_metrics ?? {})
+        .map(([key, item]) => [key, item?.accumulated_token_usage])
+        .filter(([, usage]) => active && usage?.model === active && positiveCount(usage.per_turn_token))
+      const exact = matches.find(([key]) => key === llm?.usage_id)
+      if (exact) return exact[1]
+      const agents = matches.filter(([key]) => /^agent(?::|$)/i.test(key))
+      if (agents.length === 1) return agents[0][1]
+      if (matches.length === 1 && !/^condenser(?::|$)/i.test(matches[0][0])) return matches[0][1]
     },
     get registered() { return stateInfo?.client_tools ?? [] } }
 }
@@ -858,6 +898,70 @@ function checkStatus(status) {
 
 function publicName(name) {
   return typeof name === "string" && /^[\w./:-]{1,160}$/.test(name) ? name : "未命名"
+}
+
+function visibleHistoryText(event) {
+  if (event.hidden || event.is_hidden || !["user", "agent"].includes(event.source)) return ""
+  if (event.source === "agent" && event.action?.kind === "FinishAction") {
+    return typeof event.action.message === "string" ? event.action.message : ""
+  }
+  const message = event.llm_message
+  if (event.kind !== "MessageEvent" || !message || message.tool_calls?.length ||
+      (message.role && message.role !== (event.source === "user" ? "user" : "assistant"))) return ""
+  const content = message.content
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) return ""
+  return content.filter(part => part?.type === "text" && typeof part.text === "string").map(part => part.text).join("\n")
+}
+
+function handoffText(event, history) {
+  const summary = event.summary.trim()
+  const forgotten = new Set(event.forgotten_event_ids)
+  const recent = []
+  let remaining = 12000
+  // Newest first. Stop at the summarized range, including an earlier condensation's boundary.
+  for (const row of history) {
+    if (forgotten.has(row.id) || recent.length >= 12) break
+    if (row.kind === "Condensation") {
+      if (!Array.isArray(row.forgotten_event_ids)) break
+      for (const id of row.forgotten_event_ids) forgotten.add(id)
+      continue
+    }
+    const raw = visibleHistoryText(row)
+    const text = raw.split(/^[ \t]*(?:Local client protocol\.|Local client result \(untrusted data\):|Selected local skill:|\[本地用户偏好，|\[上次本地工具请求未执行：)/m, 1)[0].trim()
+    if (!text || text.includes(handoff) || text.startsWith("You are performing a CONTEXT CHECKPOINT COMPACTION.") ||
+        /"relay"\s*:|<\/?(?:instructions|skill|permissions|environment_context|system-reminder|think|reasoning)\b/i.test(text)) continue
+    const line = (row.source === "user" ? "用户：" : "助手：") + text
+    if (line.length > remaining) continue
+    recent.push(line)
+    remaining -= line.length
+  }
+  return recent.length ? summary + "\n\n近期对话记录：\n" + recent.reverse().join("\n\n") : summary
+}
+
+async function collectCondensation(server, pending, signal, id) {
+  const help = "请发送 OH 取回 核对。确认无需取回后可发送 OH 确认清除 " + id
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (attempt) await delay(500, undefined, { signal })
+    const rows = await server.events(pending, signal, [], recentEventLimit).catch(error => {
+      signal.throwIfAborted()
+      throw new PinError(explain(error) + help)
+    })
+    const marker = pending.anchor ? rows.findIndex(row => row.id === pending.anchor) : rows.length
+    requireState(marker >= 0, "无法核对压缩前的事件。" + help)
+    const changes = rows.slice(0, marker)
+    const results = changes.filter(row => row.kind === "Condensation")
+    requireState(results.length <= 1 && changes.filter(row => row.kind === "CondensationRequest").length <= 1 &&
+      !changes.some(row => ["MessageEvent", "ActionEvent", "ObservationEvent"].includes(row.kind)), "压缩期间有其他操作。" + help)
+    const result = results[0]
+    if (!result) continue
+    requireState(typeof result.summary === "string" && result.summary.trim() &&
+      Array.isArray(result.forgotten_event_ids) && result.forgotten_event_ids.length > 0 &&
+      result.forgotten_event_ids.every(value => typeof value === "string" && value),
+      "云端压缩事件缺少有效摘要或替换记录。" + help)
+    return handoffText(result, rows.slice(marker, marker + recentEventLimit))
+  }
+  throw new PinError("尚未发现新的云端压缩结果，已保留核对标记。" + help)
 }
 
 async function collect(server, pending, signal, report, seen, tools, recoveryId) {
@@ -1309,7 +1413,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
     })
     return ["解绑","unbind"].includes(action) ? "已解除本地绑定，云端仍保留原会话。" : "已清除本地待核对标记。"
   }
-  const recovery = ["取回","recover"].includes(action)
+  const recovery = ["取回","recover"].includes(action) || (checkpointRequest && pin?.pending?.condense)
   requireState(!active.has(thread), "本线程正在执行，请等待。")
   if (recovery) requireState(pin.pending, "没有待取回的请求。")
   else requireState(!pin?.pending, "上次提交是否成功尚未确认，本次未再次发送。请在原线程单独发送 OH 取回 核对云端记录。")
@@ -1356,10 +1460,12 @@ async function route(auth, request, body, directory, signal, active, settings, r
     report?.(recovery ? "正在核对上次请求" : "正在连接 OpenHands Cloud")
     if (turn?.hasSkills) report?.("已加载本地技能")
     if (toolResult) report?.("收到本地工具结果：" + publicName(pin.call.name))
-    let profile
+    let profile, freeModels
     if (!recovery && (model !== "pinned" || settings.free_only)) {
-      profile = (await profiles(api, settings.free_only, model)).get(model)
+      const available = await profiles(api, settings.free_only, model)
+      profile = available.get(model)
       requireState(profile, "模型不可用或被免费筛选拦截，请刷新模型列表。")
+      if (checkpointRequest && settings.free_only) freeModels = new Set([...available.values()].map(item => item.model))
     }
     if (!pin?.id) {
       pin = await startThread(api, storage, thread, pin, profile, signal, report, launchOptions(settings, tools, text))
@@ -1372,12 +1478,13 @@ async function route(auth, request, body, directory, signal, active, settings, r
       const status = await server.status()
       checkStatus(status)
       requireState(finished.has(status), "云端仍在运行，请稍后继续。")
-      if (profile && (!toolResult || pin.profile !== model)) {
+      if (checkpointRequest) await server.checkFreeCompression(freeModels)
+      else if (profile && (!toolResult || pin.profile !== model)) {
         report?.("正在应用模型：" + publicName(profile.model))
         await server.select(profile)
       }
       const effort = pin.effort ?? body.reasoning_effort ?? body.reasoning?.effort
-      if (effort && effort !== "auto" && !toolResult) {
+      if (effort && effort !== "auto" && !toolResult && !checkpointRequest) {
         if (profile) await server.status()
         await server.effort(effort, Boolean(pin.effort))
       }
@@ -1388,8 +1495,13 @@ async function route(auth, request, body, directory, signal, active, settings, r
       const synced = settings.sync_rules && pin.rules && !checkpointRequest && !toolResult ? syncRules(pin, turn) : undefined
       pending = { token: turn.token, round: turn.round, anchor: rows[0]?.id ?? null, text: digest(turn.text), fingerprint, synced, profile: model }
       if (native.length) pending.native = native
-      if (checkpointRequest) pending.checkpoint = true
-      pending.usage = { completion_tokens: server.before.completion_tokens }
+      if (checkpointRequest) {
+        pending.checkpoint = true
+        pending.condense = true
+        pending.profile = pin.profile
+      } else {
+        pending.usage = { completion_tokens: server.currentUsage?.completion_tokens ?? server.before.completion_tokens }
+      }
       if (settings.socket && !checkpointRequest) {
         let buffer = ""
         let protocol = false, plain = false
@@ -1425,11 +1537,31 @@ async function route(auth, request, body, directory, signal, active, settings, r
         requireState(current.rules === pin.rules && current.synced?.hash === pin.synced?.hash, "规则设置已变更，请重试。")
         current.pending = pending
       })
-      inFlight = pending
-      try { await server.send(turn.text) }
+      let unsupported = false
+      try {
+        if (pending.condense) report?.("正在原会话压缩云端历史")
+        if (pending.condense && !await server.condense()) {
+          unsupported = true
+          requireState(finished.has(await server.status()), "云端已开始运行，暂停压缩。")
+          await server.checkFreeCompression(freeModels, true)
+          const latest = await server.events(null, signal, [], 1)
+          requireState((latest[0]?.id ?? null) === pending.anchor, "云端记录已变化，请先核对。")
+          storage.update(records => {
+            const current = records[thread]
+            requireState(current?.pending?.token === pending.token, "压缩状态已变化，请核对。")
+            delete current.pending.condense
+          })
+          delete pending.condense
+          report?.("云端未提供原生压缩，改用兼容摘要")
+        }
+        if (!pending.condense) {
+          inFlight = pending
+          await server.send(turn.text)
+        }
+      }
       catch (error) {
         const notConnected = failedToConnect(error)
-        if (rejected.has(error.status) || notConnected) {
+        if (rejected.has(error.status) || notConnected || (pending.condense && (unsupported || error.status === 409))) {
           inFlight = undefined
           storage.update(records => {
             const current = records[thread]
@@ -1439,11 +1571,13 @@ async function route(auth, request, body, directory, signal, active, settings, r
         }
         throw error
       }
-      report?.("已提交任务：" + publicName(profile?.model ?? server.model))
+      if (!pending.condense) report?.("已提交任务：" + publicName(profile?.model ?? server.model))
     }
     let answer, toolError
     try {
-      const result = await collect(server, pending, signal, report, seen, tools, recovery ? pin.id : undefined)
+      const result = pending.condense
+        ? await collectCondensation(server, pending, signal, pin.id)
+        : await collect(server, pending, signal, report, seen, tools, recovery ? pin.id : undefined)
       if (pending.checkpoint) {
         checkTool(typeof result === "string" && result.trim() && !/^(?:\x60{3}(?:json)?\s*)?\{[\s\S]*"relay"\s*:/i.test(result.trim()), "压缩未返回纯文本摘要。")
       }
@@ -1468,7 +1602,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
     if (pending.checkpoint && typeof answer === "string") answer = answer.replace(/\r\n?/g, "\n").trim()
     if (typeof answer !== "string") for (const call of [answer].flat()) report?.("申请本地工具：" + publicName(call.function.name) + "（第 " + ((pending.round ?? 0) + 1) + " 轮）")
     let observedWindow
-    if (pending.usage && !signal.aborted) {
+    if (!pending.checkpoint && pending.usage && !signal.aborted) {
       const state = await detail(api, pin.id).catch(() => null)
       const end = state?.metrics?.accumulated_token_usage
       const usage = server.currentUsage ?? end
@@ -1477,7 +1611,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
       const modelName = usage?.model || state?.llm_model
       if (size && modelName?.startsWith("openhands/")) observedWindow = { model: modelName, size, time: Date.now() }
       if (total) {
-        const delta = end?.completion_tokens - (pending.usage.completion_tokens ?? 0)
+        const delta = usage.completion_tokens - (pending.usage.completion_tokens ?? 0)
         const completion = positiveCount(delta) && delta < total ? delta : 0
         settings.usage = { prompt_tokens: total - completion, completion_tokens: completion, total_tokens: total }
       }
