@@ -688,14 +688,21 @@ async function collect(server, pending, signal, report, seen, tools) {
         const user = users[0]
         requireState(users.length === 1 && digest(messageText(user.llm_message?.content)) === pending.text, "检测到其他输入，请先在网页核对会话。")
         const replies = changes.slice(changes.indexOf(user) + 1)
-        const actions = replies.filter(event => event.kind === "ActionEvent" && event.source === "agent" && event.tool_name?.startsWith("local_"))
+        const actions = replies.filter(event => event.kind === "ActionEvent" && event.source === "agent" &&
+          event.action && typeof event.action === "object" && event.tool_name?.startsWith("local_"))
         if (actions.length) {
-          const calls = actions.map(event => {
+          const calls = actions.filter(event => event.llm_response_id === actions[0].llm_response_id).map(event => {
             const match = [...tools].find(([name, parameters]) => toolAlias(name, parameters) === event.tool_name)
             requireState(match && pending.native?.includes(event.tool_name), "本地工具已禁用或定义已发生变化，已拦截。")
-            const args = event.tool_call?.arguments
-            const { kind, ...fields } = event.action ?? {}
-            return makeCall(match[0], typeof args === "string" ? JSON.parse(args) : args ?? fields, tools)
+            const raw = event.tool_call?.arguments
+            const parsed = typeof raw === "string" ? JSON.parse(raw) : raw
+            const properties = match[1].properties ?? {}
+            const args = Object.fromEntries(Object.keys(properties).flatMap(key => {
+              if (key !== "kind" && Object.hasOwn(event.action, key)) return [[key, event.action[key]]]
+              if (parsed && Object.hasOwn(parsed, key)) return [[key, parsed[key]]]
+              return []
+            }))
+            return makeCall(match[0], args, tools)
           })
           if (!finished.has(status)) requireState(await server.interrupt(pending) || finished.has(await server.status()), "工具已分发，但云端尚未停止。请核对。")
           return calls
