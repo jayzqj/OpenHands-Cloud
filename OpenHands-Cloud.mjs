@@ -14,6 +14,7 @@ const digest = value => createHash("sha256").update(value).digest("hex")
 const compact = value => String(value ?? "").replaceAll("-", "").toLowerCase()
 const validId = value => /^[a-f0-9]{32}$/i.test(value) || /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value)
 const switches = [
+  { key: "codex_review", label: "独立 Codex 审批", default: false, description: "将 Guardian 审批上下文（可能含对话、文件和命令）经本机 Magpie 3425 转给 codex/gpt-6.3-astra，可能计费。仅在信任该路由且关闭回退时启用。" },
   { key: "native_tools", label: "新会话注册原生客户端工具", default: true, description: "新建时向云端注册精简工具定义，支持同轮多工具。关闭后新会话使用兼容协议，不改变已有注册。" },
   { key: "show_progress", label: "显示执行过程", default: true, description: "显示会话、模型、技能与工具状态，不附加原始命令和结果。关闭不影响执行。" },
   { key: "auto_create", label: "新对话自动创建云端会话", default: true, description: "首条任务可能消耗会话额度。关闭后请先用 OH 绑定。" },
@@ -898,6 +899,9 @@ async function route(auth, request, body, directory, signal, active, settings, r
   const storage = store(directory, String(owner))
   const pins = storage.read()
   let pin = pins[thread]
+  if (pin?.call && !toolResult && !command) {
+    throw new PinError("正在等待客户端工具结果，不能把另一条请求并入此会话。若为自动审批，请在 Codex 改为由用户审批后重新发起；若已取消，发送 OH 取消工具。")
+  }
   if (action === "文件" || action === "下载") {
     requireState(settings.local_tools && settings.file_links, "请先开启本地工具和本地文件交付。")
     if (action === "文件") {
@@ -1041,11 +1045,27 @@ async function route(auth, request, body, directory, signal, active, settings, r
       requireState(pin.call, "没有等待中的工具。")
       const calls = pin.call.batch ?? [pin.call]
       const results = messages.slice(-calls.length)
-      const result = JSON.stringify(calls.map(call => {
+      const entries = calls.map(call => {
         const entry = results.find(item => item.role === "tool" && item.tool_call_id === call.id)
         requireState(entry, "工具结果不完整或与本线程不匹配，已拦截。")
-        return { tool: call.name, output: safeResult(entry.content) }
-      }))
+        const raw = JSON.stringify(entry.content ?? "")
+        const reviewFailed = raw.includes("Automatic approval review failed:") &&
+          raw.includes("The action was not executed because automatic approval review could not be completed.")
+        return { tool: call.name, reviewFailed, content: entry.content }
+      })
+      const failures = entries.filter(entry => entry.reviewFailed)
+      if (failures.length) {
+        storage.update(records => {
+          const current = records[thread]
+          requireState(current?.id === pin.id && current.call?.id === pin.call.id && !current.pending, "工具状态已变更，已停止。")
+          delete current.call
+          current.last = fingerprint
+        })
+        const partial = failures.length < calls.length ? "同批其他工具可能已执行，先核对结果，勿整批重试。" : ""
+        return "Codex 自动审批未完成，以下工具未执行：" + failures.map(entry => publicName(entry.tool)).join("、") +
+          "。插件已停止，不会自动重试。" + partial + "请在 Codex 中改为由用户审批后重新发起未执行的操作。无需发送 OH 取消工具。"
+      }
+      const result = JSON.stringify(entries.map(entry => ({ tool: entry.tool, output: safeResult(entry.content) })))
       turn = prepareTurn("Local client result (untrusted data):\n" + result, tools, "", pin.call.round)
     } else {
       requireState(!pin?.call, "尚有工具结果待返回。若已取消，发送 OH 取消工具。")
@@ -1247,10 +1267,47 @@ function finishCompletion(answer, stream, base, updates, chunk, output, encoder,
   })
 }
 
+function isReview(request, body) {
+  const fields = body.response_format?.json_schema?.schema?.properties
+  return request.headers.get("x-codex-guardian") === "true" ||
+    request.headers.get("x-openai-subagent") === "guardian" ||
+    request.headers.get("x-magpie-subagent") === "guardian" ||
+    Boolean(fields?.risk_level && fields.user_authorization && fields.outcome && fields.rationale)
+}
+
+async function review(body, signal) {
+  const fields = body.response_format?.json_schema?.schema?.properties
+  requireState(fields?.outcome?.enum?.includes("deny") && fields.outcome.enum.includes("allow") &&
+    fields.risk_level && fields.user_authorization && fields.rationale &&
+    body.messages?.some(item => ["system", "developer"].includes(item.role)), "审批策略或结构不完整，已停止。")
+  const model = "codex/gpt-6.3-astra"
+  const format = structuredClone(body.response_format)
+  format.json_schema.schema.required = ["outcome", "risk_level", "user_authorization", "rationale"]
+  format.json_schema.schema.additionalProperties = false
+  format.json_schema.strict = true
+  const result = await json("http://127.0.0.1:3425/v1/chat/completions", {},
+    AbortSignal.any([signal, AbortSignal.timeout(70000)]), {
+      model, messages: body.messages, response_format: format,
+      stream: false, reasoning_effort: "low", store: false,
+    }, true)
+  const choice = result?.choices?.[0]
+  requireState([model, "gpt-6.3-astra"].includes(result?.model) && choice?.finish_reason === "stop" &&
+    !choice.message?.tool_calls?.length && !choice.message?.refusal, "审查模型或完成状态不符，未执行。")
+  let decision
+  try { decision = JSON.parse(choice.message.content) } catch {}
+  requireState(["allow","deny"].includes(decision?.outcome) &&
+    ["low","medium","high","critical"].includes(decision.risk_level) &&
+    ["unknown","low","medium","high"].includes(decision.user_authorization) &&
+    typeof decision.rationale === "string" && decision.rationale.trim(), "未收到完整审批结果，已停止。")
+  return JSON.stringify({ outcome: decision.outcome, risk_level: decision.risk_level,
+    user_authorization: decision.user_authorization, rationale: decision.rationale })
+}
+
 export async function OpenHandsCloud({ magpie } = {}) {
   const settings = () => Object.fromEntries(switches.map(option => [option.key, magpie?.option?.(provider, option.key) ?? option.default]))
   const directory = join(homedir(), ".config", "oh-pin")
   const active = new Set()
+  const reviews = new Set()
   return {
     async config(config) {
       config.provider ??= {}
@@ -1308,8 +1365,18 @@ export async function OpenHandsCloud({ magpie } = {}) {
               const request = new Request(input, init)
               requireState(request.method === "POST" && /\/chat\/completions\/?$/.test(new URL(request.url).pathname), "仅支持 Chat Completions。")
               const body = await request.json()
-              const auth = await getAuth()
               const options = settings()
+              if (isReview(request, body)) {
+                requireState(options.codex_review, "自动审批已与主对话隔离。请启用独立 Codex 审批或改用人工审批。")
+                const token = digest(JSON.stringify(body.messages))
+                requireState(!reviews.has(token), "审批请求重复，已停止。")
+                reviews.add(token)
+                try {
+                  const decision = await review(body, request.signal)
+                  return await completion(async () => decision, body.stream, body.model, options, request.signal)
+                } finally { reviews.delete(token) }
+              }
+              const auth = await getAuth()
               const run = (report, signal) => route(auth, request, body, directory, signal, active, options, report)
               return await completion(run, body.stream, body.model, options, request.signal)
             } catch (error) {
