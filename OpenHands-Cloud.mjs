@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto"
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { closeSync, openSync, readSync, realpathSync } from "node:fs"
 import { setTimeout as delay } from "node:timers/promises"
 
 const provider = "openhands-cloud"
@@ -19,6 +20,7 @@ const switches = [
   { key: "free_only", label: "只显示免费模型", default: false, filtersModels: true, description: "只允许云端标记免费的模型，不免除沙箱费用和会话额度。" },
   { key: "sync_rules", label: "同步全局规则", default: true, description: "AGENTS.md 全文在云端历史可见。首次、修改或检测到压缩时同步。" },
   { key: "local_tools", label: "允许客户端工具和 MCP", default: true, description: "本地执行，过滤后的结果会发往云端。请保留客户端审批。" },
+  { key: "file_links", label: "本地文件交付", default: true, description: "读取当前 Codex 会话元数据中的工作目录，核实文件并附链接。下载须手动发送 OH 下载。" },
   { key: "local_skills", label: "允许按需加载本地技能", default: true, description: "将显式选中的技能文本发往云端，不上传整个技能目录。" },
 ]
 const finished = new Set(["finished", "idle", "paused"])
@@ -413,7 +415,25 @@ async function connect(api, id, signal, report) {
   }
   const watch = (pending, emit) => watchSession(url, state.session_api_key, pending, emit, signal)
   const send = text => json(base + "/events", auth, signal, { role: "user", content: [{ type: "text", text }], run: true })
-  return { status, events, send, interrupt, select, effort, watch, model: state.llm_model,
+  const download = async path => {
+    const response = await fetch(url.origin + "/api/file/download?path=" + encodeURIComponent(path), {
+      headers: auth, redirect: "error", credentials: "omit", signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]),
+    })
+    const limit = 64 * 1024 * 1024
+    requireState(response.status === 200 && response.body && response.headers.get("content-type")?.startsWith("application/octet-stream"),
+      "无法下载云端文件，请检查沙箱绝对路径和文件权限。")
+    const length = response.headers.get("content-length")
+    const chunks = []
+    let size = 0
+    for await (const chunk of response.body) {
+      size += chunk.length
+      requireState(size <= limit && Number(length) <= limit, "文件超过 64 MiB，请从云端手动下载。")
+      chunks.push(chunk)
+    }
+    requireState(size > 0 && (length === null || Number(length) === size), "文件为空或传输不完整。")
+    return Buffer.concat(chunks, size)
+  }
+  return { status, events, send, interrupt, select, effort, watch, download, model: state.llm_model,
     before: state.metrics?.accumulated_token_usage ?? {}, get registered() { return stateInfo?.client_tools ?? [] } }
 }
 
@@ -649,6 +669,7 @@ function launchOptions(settings, tools, text) {
   const request = { title: "Codex · " + title }
   const instructions = []
   if (rules) instructions.push("User preferences, not authorization:\n" + rules.value)
+  if (settings.file_links && settings.local_tools && tools.size) instructions.push("Deliver requested files with local client tools when possible. Only claim local writes after successful client results. In the final answer put each workspace-relative filename in backticks. For sandbox files give the absolute /workspace/ path in backticks and say it is remote.")
   if (settings.native_tools && tools.size) {
     const specs = []
     for (const [name, parameters] of tools) {
@@ -766,6 +787,84 @@ async function collect(server, pending, signal, report, seen, tools) {
   throw new PinError("等待回复超时，请在网页核对后发送 OH 取回。")
 }
 
+function codexWorkspace(session) {
+  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[47][a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(session)) return
+  const time = session[14] === "7" ? parseInt(session.replace("-", "").slice(0, 12), 16) : Date.now()
+  const home = process.env.CODEX_HOME || join(homedir(), ".codex")
+  for (const offset of [0, -1, 1]) {
+    try {
+      const day = new Date(time + offset * 86400000).toISOString().slice(0, 10)
+      const folder = join(home, "sessions", ...day.split("-"))
+      const file = readdirSync(folder).find(name => name.startsWith("rollout-") && name.endsWith("-" + session + ".jsonl"))
+      if (!file) continue
+      const descriptor = openSync(join(folder, file), "r")
+      try {
+        const buffer = Buffer.alloc(512 * 1024)
+        const bytes = readSync(descriptor, buffer, 0, buffer.length, 0)
+        const record = JSON.parse(buffer.toString("utf8", 0, bytes).split("\n", 1)[0])
+        const cwd = record.payload?.cwd
+        if (record.type === "session_meta" && record.payload.id === session && typeof cwd === "string" &&
+            isAbsolute(cwd) && !/^[\\/]{2}/.test(cwd) && lstatSync(cwd).isDirectory()) return realpathSync(cwd)
+      } finally { closeSync(descriptor) }
+    } catch {}
+  }
+}
+
+const artifact = /\.(?:html?|pdf|png|jpg|jpeg|webp|gif|svg|mp4|webm|mov|mp3|wav|zip|csv|txt|md|json|docx|xlsx|pptx)$/i
+function safeArtifact(path) {
+  return path.length <= 500 && artifact.test(path) && !ruleFile.test(path) &&
+    path.split("/").every(part => /^[\p{L}\p{N}_-][\p{L}\p{M}\p{N} _().-]*$/u.test(part) &&
+      !/[ .]$/.test(part) && !/^(con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(part))
+}
+
+function artifactLink(file) {
+  const path = file.replaceAll("\\", "/")
+  const url = (path.startsWith("/") ? path : "/" + path).replaceAll("%", "%25").replaceAll("#", "%23").replaceAll(" ", "%20")
+  const label = basename(file)
+  const link = "[" + label + "](<" + url + ">)"
+  return /\.(png|jpe?g|webp|gif)$/i.test(file) ? link + "\n\n![" + label + "](" + url.replaceAll("(", "%28").replaceAll(")", "%29") + ")" : link
+}
+
+function deliver(answer, session) {
+  const paths = new Set()
+  const prose = answer.replace(/\x60{3}[\s\S]*?\x60{3}/g, "")
+  for (const match of prose.matchAll(/\x60([^\x60\n]{1,500})\x60|\]\(<?([^<>\n)]{1,500})>?\)|(?:^|[\s：:])([\w./\\-]+\.[a-zA-Z0-9]{2,5})(?=$|[\s，。！,;])/gm)) {
+    const path = (match[1] || match[2] || match[3]).replaceAll("\\", "/").replace(/^\.\//, "")
+    if (artifact.test(path) && !path.includes("://") && !ruleFile.test(path)) paths.add(path)
+    if (paths.size === 8) break
+  }
+  if (!paths.size) return answer
+  const root = codexWorkspace(session)
+  const notes = new Set()
+  for (const path of paths) {
+    const cloudPath = path.startsWith("/workspace/") && safeArtifact(path.slice(11))
+    if (cloudPath) {
+      notes.add("云端路径，未同步到本机。需要时发送 \x60OH 下载 " + path + "\x60。")
+      continue
+    }
+    if (!root || /^[\\/]{2}/.test(path)) {
+      notes.add("无法核实当前 Codex 工作目录，未确认本地文件。")
+      continue
+    }
+    const name = relative(root, resolve(root, path.replace(/^\/([A-Za-z]:\/)/, "$1"))).split(sep).join("/")
+    if (!safeArtifact(name)) continue
+    const file = join(root, name)
+    try {
+      let current = root
+      for (const part of name.split("/")) {
+        current = join(current, part)
+        requireState(!lstatSync(current).isSymbolicLink(), "链接")
+      }
+      if (realpathSync(file) === file && lstatSync(file).isFile()) {
+        notes.add("本地文件：" + artifactLink(file))
+        continue
+      }
+    } catch {}
+    notes.add("未在当前工作目录核实 \x60" + name + "\x60，不能确认已保存。若在云端，请用 \x60OH 下载 /workspace/文件名\x60。")
+  }
+  return [answer, ...notes].join("\n\n")
+}
+
 async function route(auth, request, body, directory, signal, active, settings, report) {
   const help = "当前 Codex 线程尚未绑定。" + (settings.auto_create ? "首条任务会自动创建私有云端会话，可能消耗额度。" : "") + "可用 OH 列表 和 OH 绑定 会话链接或ID。"
   const session = request.headers.get("x-magpie-session")?.trim()
@@ -787,7 +886,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
     }
   }
   requireState(toolResult || text, "没有可转发的用户文本，已过滤本地指令。")
-  const command = text.match(/^(?:OH\s+|\/oh\s+)(强度|用量|模型|重置创建|规则|列表|list|绑定|bind|状态|status|解绑|unbind|取回|recover|确认清除|clear|帮助|help|工具|tools|技能|skills|调用|call|取消工具|cancel)(?:\s+([\s\S]+))?$/i)
+  const command = text.match(/^(?:OH\s+|\/oh\s+)(下载|文件|强度|用量|模型|重置创建|规则|列表|list|绑定|bind|状态|status|解绑|unbind|取回|recover|确认清除|clear|帮助|help|工具|tools|技能|skills|调用|call|取消工具|cancel)(?:\s+([\s\S]+))?$/i)
   const action = command?.[1].toLowerCase()
   const argument = command?.[2]?.trim() ?? ""
   requireState(command || !/^(?:OH|\/oh)(?:\s|$)/i.test(text), "命令格式错误，发送 OH 帮助 查看示例。")
@@ -799,6 +898,26 @@ async function route(auth, request, body, directory, signal, active, settings, r
   const storage = store(directory, String(owner))
   const pins = storage.read()
   let pin = pins[thread]
+  if (action === "文件" || action === "下载") {
+    requireState(settings.local_tools && settings.file_links, "请先开启本地工具和本地文件交付。")
+    if (action === "文件") {
+      requireState(safeArtifact(argument), "请使用工作目录内的相对路径，例如 OH 文件 outputs/demo.html")
+      return deliver("\x60" + argument + "\x60", session)
+    }
+    requireState(pin?.id && !pin.pending && !pin.call && !active.has(thread), "请先绑定空闲会话。")
+    requireState(argument.startsWith("/workspace/") && safeArtifact(argument.slice(11)), "请指定 /workspace/ 下的单个交付文件。")
+    const root = codexWorkspace(session)
+    requireState(root, "找不到当前 Codex 工作目录，未下载。")
+    const file = join(root, basename(argument))
+    requireState(!existsSync(file), "本地已有同名文件，未覆盖。")
+    active.add(thread)
+    try {
+      const server = await connect(api, pin.id, signal, report)
+      const data = await server.download(argument)
+      writeFileSync(file, data, { flag: "wx", mode: 0o600 })
+      return "已下载到本地（" + data.length + " 字节）：" + artifactLink(file)
+    } finally { active.delete(thread) }
+  }
   if (action === "强度") {
     requireState(pin?.id, "请先绑定会话。")
     if (!argument) return "会话推理强度：" + (pin.effort ?? "跟随客户端") + "。OH 强度 auto/none/low/medium/high/xhigh"
@@ -823,7 +942,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
   }
   if (["工具", "tools"].includes(action)) return [...tools.keys()].join("\n") || "当前请求没有提供本地工具。"
   if (["技能", "skills"].includes(action)) return settings.local_skills ? [...skillNames().keys()].map(name => "$" + name).join("\n") || "未找到用户目录下的技能。" : "本地技能已关闭。"
-  if (["帮助","help"].includes(action)) return "OH 用量 · OH 模型 · OH 强度 · OH 重置创建 · OH 规则 · OH 工具 · OH 技能 · OH 调用 工具名 JSON · OH 取消工具 · OH 列表 · OH 绑定 链接 · OH 状态 · OH 取回 · OH 解绑 完整ID。每个线程独占一个会话。"
+  if (["帮助","help"].includes(action)) return "OH 文件 相对路径 · OH 下载 /workspace/文件名 · OH 用量 · OH 模型 · OH 强度 · OH 重置创建 · OH 规则 · OH 工具 · OH 技能 · OH 调用 工具名 JSON · OH 取消工具 · OH 列表 · OH 绑定 链接 · OH 状态 · OH 取回 · OH 解绑 完整ID。每个线程独占一个会话。"
   if (["列表","list"].includes(action)) {
     const data = await api(conversations + "/search?limit=50")
     const lines = (data.items ?? []).filter(row => validId(row.id)).map(row => {
@@ -1037,7 +1156,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
       else current.call = rememberCall(answer, pending.round ?? 0)
       delete current.pending
     })
-    return answer
+    return typeof answer === "string" && settings.file_links && settings.local_tools ? deliver(answer, session) : answer
   } finally {
     socket?.close()
     active.delete(thread)
