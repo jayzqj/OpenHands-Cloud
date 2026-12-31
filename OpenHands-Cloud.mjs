@@ -13,7 +13,7 @@ const digest = value => createHash("sha256").update(value).digest("hex")
 const compact = value => String(value ?? "").replaceAll("-", "").toLowerCase()
 const validId = value => /^[a-f0-9]{32}$/i.test(value) || /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value)
 const switches = [
-  { key: "native_tools", label: "新会话注册原生客户端工具", default: false, description: "实验功能。仅在新建时注册精简工具定义，已有会话保留兼容协议。" },
+  { key: "native_tools", label: "新会话注册原生客户端工具", default: true, description: "新建时向云端注册精简工具定义，支持同轮多工具。关闭后新会话使用兼容协议，不改变已有注册。" },
   { key: "show_progress", label: "显示执行过程", default: true, description: "显示会话、模型、技能与工具状态，不附加原始命令和结果。关闭不影响执行。" },
   { key: "auto_create", label: "新对话自动创建云端会话", default: true, description: "首条任务可能消耗会话额度。关闭后请先用 OH 绑定。" },
   { key: "free_only", label: "只显示免费模型", default: false, filtersModels: true, description: "只允许云端标记免费的已保存配置，不免除沙箱费用和会话额度。" },
