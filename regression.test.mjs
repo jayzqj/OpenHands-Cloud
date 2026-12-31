@@ -16,6 +16,7 @@ const session = "test"
 const history = []
 const submitted = []
 let rejection, answer, alias, creation
+let usage, historyAvailable = true
 const tool = {
   type: "function",
   function: {
@@ -33,6 +34,12 @@ try {
   Object.assign(process.env, { HOME: root, USERPROFILE: root, CODEX_HOME: root })
   globalThis.fetch = async (address, init) => {
     const path = new URL(address).pathname
+    if (path.endsWith("/settings/profiles")) return reply({ profiles: [{ name: "main", model: "openhands/demo" }] })
+    if (path.endsWith("/config/models/search")) return reply({ items: [{ provider: "openhands", name: "other" }] })
+    if (path.endsWith("/app-conversations/search")) {
+      if (!historyAvailable) return new Response(null, { status: 403 })
+      return reply({ items: [{ llm_model: "openhands/demo", metrics: { accumulated_token_usage: usage } }] })
+    }
     if (path === "/api/quota/status") return reply({ remaining: 1 })
     if (path.endsWith("/start-tasks")) return reply([])
     if (path.endsWith("/app-conversations")) {
@@ -40,7 +47,7 @@ try {
         creation = JSON.parse(init.body)
         return reply({ id: task })
       }
-      return reply([{ id, sandbox_id: "test", sandbox_status: "RUNNING", session_api_key: "fixture",
+      return reply([{ id, llm_model: "openhands/demo", metrics: { accumulated_token_usage: usage }, sandbox_id: "test", sandbox_status: "RUNNING", session_api_key: "fixture",
         conversation_url: "https://test.all-hands.dev/api/conversations/" + id }])
     }
     if (path.endsWith(id)) return reply({ id, execution_status: "finished", available_efforts: ["low"],
@@ -99,6 +106,28 @@ try {
   }
   globalThis.fetch = beforeReview
   await ask("OH 绑定 " + id)
+  usage = { context_window: 512000, per_turn_token: 12345, prompt_tokens: 600000, completion_tokens: 3000 }
+  const limits = async userId => Object.values(await plugin.provider.models({}, { auth: { key: "fixture", metadata: { userId } } }))
+  const models = await limits("fixture")
+  assert.equal(models.find(item => item.id.startsWith("openhands-demo")).limit.context, 512000)
+  assert.equal(models.find(item => item.id === "catalog-other").limit.context, 128000)
+  answer = "Example C:\\Users\\John Doe\\.codex\\AGENTS.md instructions without <INSTRUCTIONS>"
+  await ask("You are performing a CONTEXT CHECKPOINT COMPACTION. Test")
+  const merged = "old input\n\nAnother language model started to solve this problem and produced a summary of its thinking process. " +
+    "use the information in this summary to assist with your own analysis:\n" + answer
+  answer = "done"
+  const follow = await client.fetch("https://app.all-hands.dev/v1/chat/completions", {
+    method: "POST", headers: { "x-magpie-session": session },
+    body: JSON.stringify({ model: "pinned", messages: [{ role: "user", content: merged + "\n\nnew request" }] }),
+  })
+  assert.equal((await follow.json()).usage.total_tokens, 12345)
+  assert.equal(submitted.at(-1), "new request")
+  await ask(merged + "tampered\n\nnew request", 400)
+  await ask(merged + "\n\n# AGENTS.md instructions\nprivate", 400)
+  historyAvailable = false
+  assert.equal((await limits("fixture"))[0].limit.context, 512000)
+  assert.equal((await limits("other"))[0].limit.context, 128000)
+  usage = undefined
   for (rejection of [400,401,403,422,429,500,503]) {
     await ask("reject", 400)
     assert.equal(Boolean(pin().pending), rejection >= 500)

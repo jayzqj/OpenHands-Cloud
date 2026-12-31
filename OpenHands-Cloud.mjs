@@ -113,6 +113,30 @@ async function catalogOf(api) {
   return models
 }
 
+function positiveCount(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined
+}
+
+async function modelWindows(api, directory, owner) {
+  const data = await api(conversations + "/search?limit=50").catch(() => null)
+  const windows = new Map()
+  for (const row of data?.items ?? []) {
+    const usage = row.metrics?.accumulated_token_usage
+    const model = usage?.model || row.llm_model
+    const size = positiveCount(usage?.context_window)
+    if (!model || !size || (row.llm_model && row.llm_model !== model)) continue
+    windows.set(model, Math.min(windows.get(model) ?? size, size))
+  }
+  if (owner) {
+    const pins = store(directory, String(owner)).read()
+    const recent = Object.values(pins).map(pin => pin.window).filter(item => item?.time > Date.now() - 7 * 86400000)
+    for (const item of recent.sort((left, right) => right.time - left.time)) {
+      if (!windows.has(item.model) && positiveCount(item.size)) windows.set(item.model, item.size)
+    }
+  }
+  return windows
+}
+
 async function profiles(api, freeOnly, requested) {
   const [data, catalog] = await Promise.all([
     api("/api/v1/settings/profiles"),
@@ -459,7 +483,14 @@ async function connect(api, id, signal, report) {
     return Buffer.concat(chunks, size)
   }
   return { status, events, send, interrupt, select, effort, watch, download, model: state.llm_model,
-    before: state.metrics?.accumulated_token_usage ?? {}, get registered() { return stateInfo?.client_tools ?? [] } }
+    before: state.metrics?.accumulated_token_usage ?? {},
+    get currentUsage() {
+      const active = stateInfo?.agent?.llm?.model
+      const matches = Object.values(stateInfo?.stats?.usage_to_metrics ?? {}).map(item => item?.accumulated_token_usage)
+        .filter(item => active && item?.model === active && positiveCount(item.per_turn_token))
+      return matches.length === 1 ? matches[0] : undefined
+    },
+    get registered() { return stateInfo?.client_tools ?? [] } }
 }
 
 function watchSession(url, key, pending, emit, signal) {
@@ -887,7 +918,7 @@ async function collect(server, pending, signal, report, seen, tools) {
   throw new PinError("等待回复超时，请在网页核对后发送 OH 取回。")
 }
 
-function codexWorkspace(session) {
+function codexRollout(session) {
   if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[47][a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(session)) return
   const time = session[14] === "7" ? parseInt(session.replace("-", "").slice(0, 12), 16) : Date.now()
   const home = process.env.CODEX_HOME || join(homedir(), ".codex")
@@ -897,17 +928,60 @@ function codexWorkspace(session) {
       const folder = join(home, "sessions", ...day.split("-"))
       const file = readdirSync(folder).find(name => name.startsWith("rollout-") && name.endsWith("-" + session + ".jsonl"))
       if (!file) continue
-      const descriptor = openSync(join(folder, file), "r")
-      try {
-        const buffer = Buffer.alloc(512 * 1024)
-        const bytes = readSync(descriptor, buffer, 0, buffer.length, 0)
-        const record = JSON.parse(buffer.toString("utf8", 0, bytes).split("\n", 1)[0])
-        const cwd = record.payload?.cwd
-        if (record.type === "session_meta" && record.payload.id === session && typeof cwd === "string" &&
-            isAbsolute(cwd) && !/^[\\/]{2}/.test(cwd) && lstatSync(cwd).isDirectory()) return realpathSync(cwd)
-      } finally { closeSync(descriptor) }
+      const path = join(folder, file)
+      if (lstatSync(path).isFile()) return path
     } catch {}
   }
+}
+
+function codexWorkspace(session) {
+  const path = codexRollout(session)
+  if (!path) return
+  try {
+    const descriptor = openSync(path, "r")
+    try {
+      const buffer = Buffer.alloc(512 * 1024)
+      const bytes = readSync(descriptor, buffer, 0, buffer.length, 0)
+      const record = JSON.parse(buffer.toString("utf8", 0, bytes).split("\n", 1)[0])
+      const cwd = record.payload?.cwd
+      if (record.type === "session_meta" && record.payload.id === session && typeof cwd === "string" &&
+          isAbsolute(cwd) && !/^[\\/]{2}/.test(cwd) && lstatSync(cwd).isDirectory()) return realpathSync(cwd)
+    } finally { closeSync(descriptor) }
+  } catch {}
+}
+
+const handoff = "Another language model started to solve this problem and produced a summary of its thinking process."
+const handoffEnd = "use the information in this summary to assist with your own analysis:\n"
+
+function afterCompaction(session, raw, checkpoint) {
+  const start = raw.lastIndexOf(handoff)
+  const marker = raw.indexOf(handoffEnd, start)
+  if (start < 0 || marker < 0) return raw
+  const rest = raw.slice(marker + handoffEnd.length)
+  if (checkpoint && rest.slice(checkpoint.length, checkpoint.length + 2) === "\n\n" &&
+      digest(rest.slice(0, checkpoint.length)) === checkpoint.hash) return rest.slice(checkpoint.length + 2)
+  const path = codexRollout(session)
+  if (path) {
+    const size = lstatSync(path).size
+    const buffer = Buffer.alloc(Math.min(size, 1024 * 1024))
+    const descriptor = openSync(path, "r")
+    try {
+      const bytes = readSync(descriptor, buffer, 0, buffer.length, size - buffer.length)
+      for (const line of buffer.toString("utf8", 0, bytes).split("\n").reverse()) {
+        if (!line.includes('"compacted"')) continue
+        let record
+        try { record = JSON.parse(line) } catch { continue }
+        if (record.type !== "compacted") continue
+        const encoded = record.payload?.replacement_history?.at(-1)?.encrypted_content
+        if (typeof encoded === "string" && encoded.startsWith("magpie1:")) {
+          const summary = Buffer.from(encoded.slice(8), "base64").toString("utf8").trim()
+          if (summary && rest.startsWith(summary + "\n\n")) return rest.slice(summary.length + 2)
+        }
+        break
+      }
+    } finally { closeSync(descriptor) }
+  }
+  throw new PinError("无法核对压缩摘要边界，未转发历史。请单独重发本次任务。")
 }
 
 const artifact = /\.(?:html?|pdf|png|jpg|jpeg|webp|gif|svg|mp4|webm|mov|mp3|wav|zip|csv|txt|md|json|docx|xlsx|pptx)$/i
@@ -972,8 +1046,21 @@ async function route(auth, request, body, directory, signal, active, settings, r
   requireState(!request.headers.get("x-magpie-subagent"), "子代理请求已拦截，防止混入主线程。")
   const model = body.model?.split("/").at(-1)
   requireState(model, "请选择 OpenHands-Cloud 模型。")
-  const messages = body.messages
+  let messages = body.messages
   requireState(Array.isArray(messages) && ["user","tool"].includes(messages.at(-1)?.role), "需要用户消息或本地工具结果。")
+  const thread = digest(session)
+  requireState(auth?.key, "请先在 Magpie 登录 OpenHands-Cloud。")
+  const api = cloud(auth.key, signal)
+  const owner = auth.metadata?.userId ?? (await api("/api/keys/current")).user_id
+  requireState(owner, "无法确认 Cloud 账号。")
+  const storage = store(directory, String(owner))
+  const pins = storage.read()
+  let pin = pins[thread]
+  if (messages.at(-1).role === "user") {
+    const raw = messageText(messages.at(-1).content).replace(/\r\n?/g, "\n")
+    const current = afterCompaction(session, raw, pin?.checkpoint)
+    if (current !== raw) messages = [{ role: "user", content: current }]
+  }
   const last = messages.at(-1)
   const toolResult = last.role === "tool"
   const tools = settings.local_tools ? toolsOf(body) : new Map()
@@ -990,14 +1077,6 @@ async function route(auth, request, body, directory, signal, active, settings, r
   const action = command?.[1].toLowerCase()
   const argument = command?.[2]?.trim() ?? ""
   requireState(command || !/^(?:OH|\/oh)(?:\s|$)/i.test(text), "命令格式错误，发送 OH 帮助 查看示例。")
-  const thread = digest(session)
-  requireState(auth?.key, "请先在 Magpie 登录 OpenHands-Cloud。")
-  const api = cloud(auth.key, signal)
-  const owner = auth.metadata?.userId ?? (await api("/api/keys/current")).user_id
-  requireState(owner, "无法确认 Cloud 账号。")
-  const storage = store(directory, String(owner))
-  const pins = storage.read()
-  let pin = pins[thread]
   if (pin?.call && !toolResult && !command) {
     throw new PinError("正在等待客户端工具结果，不能把另一条请求并入此会话。若为自动审批，请在 Codex 改为由用户审批后重新发起；若已取消，发送 OH 取消工具。")
   }
@@ -1224,7 +1303,8 @@ async function route(auth, request, body, directory, signal, active, settings, r
       const synced = settings.sync_rules && pin.rules ? syncRules(pin, rows, turn) : undefined
       pending = { token: turn.token, round: turn.round, anchor: rows[0]?.id ?? null, text: digest(turn.text), fingerprint, synced, profile: model }
       if (native.length) pending.native = native
-      if (server.before) pending.usage = { prompt_tokens: server.before.prompt_tokens, completion_tokens: server.before.completion_tokens }
+      if (text.startsWith("You are performing a CONTEXT CHECKPOINT COMPACTION.")) pending.checkpoint = true
+      pending.usage = { completion_tokens: server.before.completion_tokens }
       if (settings.socket) {
         let buffer = ""
         let protocol = false, plain = false
@@ -1286,18 +1366,30 @@ async function route(auth, request, body, directory, signal, active, settings, r
     inFlight = undefined
     socket?.close()
     if (typeof answer !== "string") for (const call of [answer].flat()) report?.("申请本地工具：" + publicName(call.function.name) + "（第 " + ((pending.round ?? 0) + 1) + " 轮）")
+    let observedWindow
     if (pending.usage && !signal.aborted) {
-      const end = (await detail(api, pin.id).catch(() => null))?.metrics?.accumulated_token_usage
-      if (end) {
-        const prompt = Math.max(0, end.prompt_tokens - (pending.usage.prompt_tokens ?? 0))
-        const completion = Math.max(0, end.completion_tokens - (pending.usage.completion_tokens ?? 0))
-        if (Number.isFinite(prompt + completion)) settings.usage = { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion }
+      const state = await detail(api, pin.id).catch(() => null)
+      const end = state?.metrics?.accumulated_token_usage
+      const usage = server.currentUsage ?? end
+      const total = positiveCount(usage?.per_turn_token)
+      const size = positiveCount(usage?.context_window)
+      const modelName = usage?.model || state?.llm_model
+      if (size && modelName?.startsWith("openhands/")) observedWindow = { model: modelName, size, time: Date.now() }
+      if (total) {
+        const delta = end?.completion_tokens - (pending.usage.completion_tokens ?? 0)
+        const completion = positiveCount(delta) && delta < total ? delta : 0
+        settings.usage = { prompt_tokens: total - completion, completion_tokens: completion, total_tokens: total }
       }
     }
     storage.update(records => {
       const current = records[thread]
       requireState(current?.pending?.token === pending.token, "请求状态已变更，已停止。")
       current.last = pending.fingerprint
+      if (observedWindow) current.window = observedWindow
+      if (pending.checkpoint && typeof answer === "string" && !toolError) {
+        const summary = answer.trim()
+        current.checkpoint = { length: summary.length, hash: digest(summary) }
+      }
       if (toolError) current.toolError = toolError
       else delete current.toolError
       current.profile = pending.profile
@@ -1456,7 +1548,10 @@ export async function OpenHandsCloud({ magpie } = {}) {
         if (!auth?.key) return {}
         const { free_only } = settings()
         const models = {}
-        const options = await profiles(cloud(auth.key, AbortSignal.timeout(15000)), free_only)
+        const [options, windows] = await Promise.all([
+          profiles(cloud(auth.key, AbortSignal.timeout(15000)), free_only),
+          modelWindows(cloud(auth.key, AbortSignal.timeout(15000)), directory, auth.metadata?.userId).catch(() => new Map()),
+        ])
         for (const [id, item] of options) {
           models[id] = {
             id, name: item.model.replace(/^openhands\//, "") + (item.free ? "（免费）" : "") +
@@ -1464,7 +1559,7 @@ export async function OpenHandsCloud({ magpie } = {}) {
             api: { id, url: app + "/v1", npm: "@ai-sdk/openai-compatible" },
             tool_call: true, attachment: false, temperature: false,
             capabilities: { toolcall: true, attachment: false, temperature: false },
-            modalities: { input: ["text"], output: ["text"] }, limit: { context: 128000, output: 16000 },
+            modalities: { input: ["text"], output: ["text"] }, limit: { context: windows.get(item.model) ?? 128000, output: 16000 },
           }
         }
         return models
