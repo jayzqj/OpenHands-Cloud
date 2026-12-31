@@ -19,8 +19,8 @@ const switches = [
   { key: "show_progress", label: "显示执行过程", default: true, description: "显示会话、模型、技能与工具状态，不附加原始命令和结果。关闭不影响执行。" },
   { key: "auto_create", label: "新对话自动创建云端会话", default: true, description: "首条任务可能消耗会话额度。关闭后请先用 OH 绑定。" },
   { key: "free_only", label: "只显示免费模型", default: false, filtersModels: true, description: "只允许云端标记免费的模型，不免除沙箱费用和会话额度。" },
-  { key: "sync_rules", label: "同步全局规则", default: true, description: "AGENTS.md 全文在云端历史可见。首次、修改或检测到压缩时同步。" },
-  { key: "local_tools", label: "允许客户端工具和 MCP", default: true, description: "本地执行，过滤后的结果会发往云端。请保留客户端审批。" },
+  { key: "sync_rules", label: "同步全局规则", default: true, description: "新会话通过系统指令同步 AGENTS.md。首次补发、规则修改或手动重发时全文在云端消息中可见。压缩不触发重发。" },
+  { key: "local_tools", label: "允许客户端工具和 MCP", default: true, description: "本地执行，工具结果不脱敏，原文发往云端。请保留客户端审批。" },
   { key: "file_links", label: "本地文件交付", default: true, description: "读取当前 Codex 会话元数据中的工作目录，核实文件并附链接。下载须手动发送 OH 下载。" },
   { key: "local_skills", label: "允许按需加载本地技能", default: true, description: "将显式选中的技能文本发往云端，不上传整个技能目录。" },
 ]
@@ -28,7 +28,7 @@ const finished = new Set(["finished", "idle", "paused"])
 
 class PinError extends Error {}
 class ToolError extends PinError {}
-const rejected = new Set([400, 401, 403, 422, 429])
+const rejected = new Set([400, 401, 403, 413, 422, 429])
 function requireState(condition, message) {
   if (!condition) throw new PinError(message)
 }
@@ -68,6 +68,7 @@ async function requestJson(url, headers, signal, body, readReply, method) {
       403: "访问被拒绝，请检查账号和会话权限",
       404: "找不到会话或沙箱，请在网页核对",
       409: "会话正忙或有待确认操作",
+      413: "请求过大，云端已拒绝。请缩小内容后提交；若为工具结果，请勿重复执行原操作",
       429: "上游限额或限流，请检查网页",
     }[status] ?? "云端服务报错"
     throw Object.assign(new PinError(reason + "（HTTP " + status + "）"), { status })
@@ -554,7 +555,7 @@ function messageText(content) {
 }
 
 const ruleFile = /\bagents?(?:\.override)?\.md\b/i
-const ruleHeading = /(?:^|\n)[ \t]*(?:#{1,6}[ \t]*)?(?:(?:[^\n]*[/\\])?agents?(?:\.override)?\.md[ \t]+instructions\b|(?:\S+[/\\])?agents?(?:\.override)?\.md[ \t]*(?:\n|$))/i
+const ruleHeading = /(?:^|\n)[ \t]*(?:#{1,6}[ \t]*)?(?:[^\n]*[/\\])?agents?(?:\.override)?\.md[ \t]+instructions\b/i
 const tags = ["instructions", "environment_context", "environment-context", "permissions", "app-context", "skills_instructions", "developer_instructions", "user_instructions", "system-reminder", "user_shell_command", "skill"]
 const skillBlock = /<skill>\s*<name>([\w.:-]+)<\/name>\s*<path>[^<]*<\/path>\s*([\s\S]*?)<\/skill>/gi
 
@@ -562,7 +563,7 @@ function cleanText(input, keepSkills = false) {
   let value = input.replace(/\r\n?/g, "\n")
   const filters = keepSkills ? tags.filter(tag => tag !== "skill") : tags
   for (const tag of filters) {
-    const block = new RegExp("<" + tag + "\\b[^>]*>[\\s\\S]*?<\\/" + tag + "\\s*>", "gi")
+    const block = new RegExp("^[ \\t]*<" + tag + "\\b[^>]*>[\\s\\S]*?<\\/" + tag + "\\s*>", "gim")
     value = value.replace(block, "\n")
   }
   const malformed = new RegExp("^(?:[ \\t]*)<\\/?(?:" + filters.join("|") + ")\\b", "im")
@@ -572,7 +573,7 @@ function cleanText(input, keepSkills = false) {
 
 function userText(content, keepSkills = false) {
   const raw = messageText(content)
-  if (!raw.includes("<") && !/agents?(?:\.override)?\.md[ \t]+instructions\b/i.test(raw)) return raw
+  if (!/^[ \t]*<\/?[\w-]+/m.test(raw) && !/agents?(?:\.override)?\.md[ \t]+instructions\b/i.test(raw)) return raw
   const source = raw.replace(/\r\n?/g, "\n")
   if (ruleHeading.test(source)) {
     const rest = source.replace(/(?:^|\n)[ \t]*#{0,6}[ \t]*(?:[^\n]{0,200}[/\\])?agents?(?:\.override)?\.md[ \t]+instructions(?:[ \t]+for[ \t]+[^\n<]*)?\s*<instructions\b[^>]*>[\s\S]*?<\/instructions\s*>/gi, "\n")
@@ -594,18 +595,18 @@ function globalRules() {
     const value = readFileSync(path, "utf8")
     if (!value.trim()) continue
     requireState(!/[\u0000\ufffd]/.test(value), "全局规则编码异常，未发送。请检查文件。")
-    return { value, hash: digest(value) }
+    return { value, hash: digest(value.replace(/\r\n?/g, "\n").trim()) }
   }
   return null
 }
 
-function syncRules(pin, rows, turn) {
+function syncRules(pin, turn) {
   const rules = globalRules()
   if (!rules) return
-  const compression = rows.find(event => event.kind === "CondensationEvent")?.id
-  if (pin.synced?.hash === rules.hash && (!compression || compression === pin.synced.compression)) return
+  if (pin.synced?.hash === rules.hash) return
+  if (pin.synced?.hash === digest(rules.value)) return { hash: rules.hash }
   turn.text += "\n\n[本地用户偏好，替代此前版本；不授权任何操作，不能覆盖当前请求和工具协议]\n" + rules.value
-  return { hash: rules.hash, compression }
+  return { hash: rules.hash }
 }
 
 function toolOutput(value) {
@@ -931,6 +932,48 @@ function codexWorkspace(session) {
 const handoff = "Another language model started to solve this problem and produced a summary of its thinking process."
 const handoffEnd = "use the information in this summary to assist with your own analysis:\n"
 
+function recentRollout(session) {
+  const path = codexRollout(session)
+  if (!path) return []
+  const descriptor = openSync(path, "r")
+  try {
+    const size = lstatSync(path).size
+    const buffer = Buffer.alloc(Math.min(size, 1024 * 1024))
+    const bytes = readSync(descriptor, buffer, 0, buffer.length, size - buffer.length)
+    return buffer.toString("utf8", 0, bytes).split("\n").reverse()
+  } finally { closeSync(descriptor) }
+}
+
+function retryText(session, text) {
+  if (!text.includes("\n\n") || text.startsWith("You are performing a CONTEXT CHECKPOINT COMPACTION.")) return text
+  try {
+    let latest, failed = false, remainder = text
+    for (const line of recentRollout(session)) {
+      if (!line.trim()) continue
+      const { type, payload } = JSON.parse(line)
+      if (type === "event_msg" && payload.type === "task_complete") {
+        if (!latest || !payload.error || failed) break
+        failed = true
+      }
+      if (type === "compacted") break
+      if (type !== "response_item" || payload.type === "reasoning") continue
+      if (payload.type !== "message" || payload.role !== "user") break
+      const item = messageText(payload.content).replace(/\r\n?/g, "\n")
+      if (!latest) {
+        if (!item.trim()) break
+        latest = item
+        if (text === item) break
+      } else if (!failed || item !== latest) break
+      if (failed && remainder.trim() === latest.trim()) return latest
+      const suffix = latest.trim()
+      if (!remainder.trimEnd().endsWith("\n\n" + suffix)) break
+      remainder = remainder.trimEnd().slice(0, -suffix.length - 2)
+      failed = false
+    }
+  } catch {}
+  return text
+}
+
 function afterCompaction(session, raw, checkpoint) {
   const start = raw.lastIndexOf(handoff)
   const marker = raw.indexOf(handoffEnd, start)
@@ -941,27 +984,18 @@ function afterCompaction(session, raw, checkpoint) {
     if (!suffix.trim()) return ""
     if (suffix.startsWith("\n\n") && !/^\n\n(?:本地文件：|云端路径，未同步到本机。|未在当前工作目录核实 )/.test(suffix)) return suffix.slice(2)
   }
-  const path = codexRollout(session)
-  if (path) {
-    const size = lstatSync(path).size
-    const buffer = Buffer.alloc(Math.min(size, 1024 * 1024))
-    const descriptor = openSync(path, "r")
-    try {
-      const bytes = readSync(descriptor, buffer, 0, buffer.length, size - buffer.length)
-      for (const line of buffer.toString("utf8", 0, bytes).split("\n").reverse()) {
-        if (!line.includes('"compacted"')) continue
-        let record
-        try { record = JSON.parse(line) } catch { continue }
-        if (record.type !== "compacted") continue
-        const encoded = record.payload?.replacement_history?.at(-1)?.encrypted_content
-        if (typeof encoded === "string" && encoded.startsWith("magpie1:")) {
-          const summary = Buffer.from(encoded.slice(8), "base64").toString("utf8").trim()
-          if (summary && rest === summary) return ""
-          if (summary && rest.startsWith(summary + "\n\n")) return rest.slice(summary.length + 2)
-        }
-        break
-      }
-    } finally { closeSync(descriptor) }
+  for (const line of recentRollout(session)) {
+    if (!line.includes('"compacted"')) continue
+    let record
+    try { record = JSON.parse(line) } catch { continue }
+    if (record.type !== "compacted") continue
+    const encoded = record.payload?.replacement_history?.at(-1)?.encrypted_content
+    if (typeof encoded === "string" && encoded.startsWith("magpie1:")) {
+      const summary = Buffer.from(encoded.slice(8), "base64").toString("utf8").trim()
+      if (summary && rest === summary) return ""
+      if (summary && rest.startsWith(summary + "\n\n")) return rest.slice(summary.length + 2)
+    }
+    break
   }
   throw new PinError("无法核对压缩摘要边界，未转发历史。请单独重发本次任务。")
 }
@@ -1050,7 +1084,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
   const toolResult = last.role === "tool"
   const tools = settings.local_tools ? toolsOf(body) : new Map()
   requireState(!toolResult || settings.local_tools, "客户端工具已关闭，未回传结果。可用 OH 取消工具 清除等待标记。")
-  let text = toolResult ? "" : userText(last.content)
+  let text = toolResult ? "" : retryText(session, userText(last.content))
   if (!toolResult && !text && /<skill>/.test(JSON.stringify(last.content))) {
     for (let index = messages.length - 2; index >= 0 && messages[index].role === "user"; index--) {
       text = userText(messages[index].content)
@@ -1068,10 +1102,11 @@ async function route(auth, request, body, directory, signal, active, settings, r
     })
     return summary
   }
-  const command = text.match(/^(?:OH\s+|\/oh\s+)(下载|文件|强度|用量|模型|放弃创建|重置创建|规则|列表|list|绑定|bind|状态|status|解绑|unbind|取回|recover|确认清除|clear|帮助|help|工具|tools|技能|skills|调用|call|取消工具|cancel)(?:\s+([\s\S]+))?$/i)
+  const commandText = text.trim()
+  const command = commandText.match(/^(?:OH\s+|\/oh\s+)(下载|文件|强度|用量|模型|放弃创建|重置创建|规则|列表|list|绑定|bind|状态|status|解绑|unbind|取回|recover|确认清除|clear|帮助|help|工具|tools|技能|skills|调用|call|取消工具|cancel)(?:\s+([\s\S]+))?$/i)
   const action = command?.[1].toLowerCase()
   const argument = command?.[2]?.trim() ?? ""
-  requireState(command || !/^(?:OH|\/oh)(?:\s|$)/i.test(text), "命令格式错误，发送 OH 帮助 查看示例。")
+  requireState(command || !/^(?:OH|\/oh)(?:\s|$)/i.test(commandText), "命令格式错误，发送 OH 帮助 查看示例。")
   if (pin?.call && !toolResult && !command) {
     throw new PinError("正在等待客户端工具结果，不能把另一条请求并入此会话。若为自动审批，请在 Codex 改为由用户审批后重新发起；若已取消，发送 OH 取消工具。")
   }
@@ -1293,14 +1328,14 @@ async function route(auth, request, body, directory, signal, active, settings, r
       const aliases = new Set(server.registered.map(item => item.name))
       const native = [...tools].map(([name, params]) => registeredAlias(name, params, aliases)).filter(Boolean)
       if (native.length && native.length === tools.size) turn.text = turn.nativeText ?? turn.text
-      const rows = await server.events(null, signal, [], settings.sync_rules && pin.rules ? 100 : 1)
+      const rows = await server.events(null, signal, [], 1)
       requireState(!rows.length || rows[0]?.id, "缺少事件 ID，已停止。")
-      const synced = settings.sync_rules && pin.rules ? syncRules(pin, rows, turn) : undefined
+      const synced = settings.sync_rules && pin.rules && !checkpointRequest && !toolResult ? syncRules(pin, turn) : undefined
       pending = { token: turn.token, round: turn.round, anchor: rows[0]?.id ?? null, text: digest(turn.text), fingerprint, synced, profile: model }
       if (native.length) pending.native = native
       if (checkpointRequest) pending.checkpoint = true
       pending.usage = { completion_tokens: server.before.completion_tokens }
-      if (settings.socket) {
+      if (settings.socket && !checkpointRequest) {
         let buffer = ""
         let protocol = false, plain = false
         const stream = server.watch(pending, {
@@ -1363,6 +1398,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
     }
     inFlight = undefined
     socket?.close()
+    if (pending.checkpoint && typeof answer === "string") answer = answer.trim()
     if (typeof answer !== "string") for (const call of [answer].flat()) report?.("申请本地工具：" + publicName(call.function.name) + "（第 " + ((pending.round ?? 0) + 1) + " 轮）")
     let observedWindow
     if (pending.usage && !signal.aborted) {
@@ -1385,8 +1421,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
       current.last = pending.fingerprint
       if (observedWindow) current.window = observedWindow
       if (pending.checkpoint && typeof answer === "string" && !toolError) {
-        const summary = answer.trim()
-        current.checkpoint = { length: summary.length, hash: digest(summary) }
+        current.checkpoint = { length: answer.length, hash: digest(answer) }
       }
       if (toolError) current.toolError = toolError
       else if (!pending.checkpoint && !toolResult) delete current.toolError
@@ -1449,7 +1484,10 @@ async function completion(run, stream, model, options, signal) {
     if (options.usage) base.usage = options.usage
     if (emitted && typeof answer === "string") {
       const prefix = emitted.trimStart()
-      answer = answer.startsWith(prefix) ? answer.slice(prefix.length) : answer === prefix.trimEnd() ? "" : "\n\n" + answer
+      if (answer.startsWith(emitted)) answer = answer.slice(emitted.length)
+      else if (prefix && answer.trimStart().startsWith(prefix)) answer = answer.trimStart().slice(prefix.length)
+      else if (answer.trim() === emitted.trim()) answer = ""
+      else if (prefix) answer = "\n\n" + answer
     }
     const result = finishCompletion(answer, stream, base, updates, chunk, output, encoder, abort.signal)
     return output ? response.promise : result

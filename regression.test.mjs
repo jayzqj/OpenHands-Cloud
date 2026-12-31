@@ -1,18 +1,28 @@
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
+import { spawnSync } from "node:child_process"
 import { join } from "node:path"
 import { OpenHandsCloud } from "./OpenHands-Cloud.mjs"
 
-const root = mkdtempSync(join(tmpdir(), "oh-regression-"))
+if (process.versions.bun && !process.argv.includes("--isolated")) {
+  const isolated = mkdtempSync(join(tmpdir(), "oh-bun-"))
+  const child = spawnSync(process.execPath, [process.argv[1], "--isolated"], {
+    env: { ...process.env, HOME: isolated, USERPROFILE: isolated, CODEX_HOME: isolated }, stdio: "inherit",
+  })
+  rmSync(isolated, { recursive: true, force: true })
+  process.exit(child.status ?? 1)
+}
+const root = process.versions.bun ? homedir() : mkdtempSync(join(tmpdir(), "oh-regression-"))
+if (process.versions.bun) assert(root === process.env.CODEX_HOME && root.startsWith(join(tmpdir(), "oh-bun-")))
 const previous = { ...process.env }
 const originalFetch = globalThis.fetch
 const hash = value => createHash("sha256").update(value).digest("hex")
 const folder = join(root, ".config", "oh-pin")
 const id = "a".repeat(32)
 const task = "b".repeat(32)
-const session = "test"
+const session = "12345678-1234-4234-8234-123456789abc"
 const history = []
 const submitted = []
 let rejection, answer, alias, creation
@@ -107,6 +117,62 @@ try {
   }
   globalThis.fetch = beforeReview
   await ask("OH 绑定 " + id)
+  async function streamCheck() {
+    const originalSocket = globalThis.WebSocket
+    const previousFetch = globalThis.fetch
+    let socket
+    globalThis.WebSocket = class {
+      constructor() {
+        socket = this
+        queueMicrotask(() => this.frame({ type: "sync", through_seq: 0 }))
+      }
+      frame(data) { this.onmessage({ data: JSON.stringify(data) }) }
+      close() {}
+    }
+    globalThis.fetch = async (address, init) => {
+      const response = await previousFetch(address, init)
+      if (new URL(address).pathname.endsWith("/events")) {
+        socket.frame({ type: "durable", seq: 1, event: history[1] })
+        socket.frame({ type: "item_started", item_id: "message" })
+        socket.frame({ type: "delta", item_id: "message", order: 1, kind: "text", content: answer })
+      }
+      return response
+    }
+    try {
+      answer = "\n\nHello world"
+      const response = await client.fetch("https://app.all-hands.dev/v1/chat/completions", {
+        method: "POST", headers: { "x-magpie-session": session },
+        body: JSON.stringify({ model: "pinned", stream: true, messages: [{ role: "user", content: "stream test" }] }),
+      })
+      const chunks = (await response.text()).split("\n").filter(line => line.startsWith("data: {"))
+      const output = chunks.map(line => JSON.parse(line.slice(6)).choices[0].delta.content ?? "").join("")
+      assert.equal(output, answer)
+    } finally {
+      globalThis.WebSocket = originalSocket
+      globalThis.fetch = previousFetch
+    }
+  }
+  await streamCheck()
+  const previousCount = submitted.length
+  for (const command of [" OH 状态", "OH 状态\n", " \nOH 帮助 \n"]) {
+    assert.match(await ask(command), /沙箱|OH 绑定/)
+  }
+  assert.equal(submitted.length, previousCount)
+  const logs = join(root, "sessions", ...new Date().toISOString().slice(0, 10).split("-"))
+  mkdirSync(logs, { recursive: true })
+  const log = join(logs, "rollout-test-" + session + ".jsonl")
+  const entry = text => ({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } })
+  const failed = { type: "event_msg", payload: { type: "task_complete", error: "network" } }
+  const retry = async (rows, text, expected) => {
+    writeFileSync(log, rows.map(row => JSON.stringify(row)).join("\n"))
+    await ask(text)
+    assert.equal(submitted.at(-1), expected)
+  }
+  answer = "ok"
+  await retry([entry("repeat"), failed, entry("repeat")], "repeat\n\nrepeat", "repeat")
+  await retry([entry("again\n"), failed, entry("again\n")], "again\n\nagain", "again\n")
+  await retry([entry("poem\n\npoem")], "poem\n\npoem", "poem\n\npoem")
+  await retry([entry("yes"), entry("yes")], "yes\n\nyes", "yes\n\nyes")
   usage = { context_window: 512000, per_turn_token: 12345, prompt_tokens: 600000, completion_tokens: 3000 }
   const limits = async userId => Object.values(await plugin.provider.models({}, { auth: { key: "fixture", metadata: { userId } } }))
   const models = await limits("fixture")
@@ -115,7 +181,10 @@ try {
   answer = "Example C:\\Users\\John Doe\\.codex\\AGENTS.md instructions without <INSTRUCTIONS>"
   answer += "\n/workspace/demo.html"
   const compact = "You are performing a CONTEXT CHECKPOINT COMPACTION. Test"
-  assert.equal(await ask(compact), answer)
+  const summaryText = answer
+  answer = "\n\n" + summaryText + "\n"
+  assert.equal(await ask(compact), summaryText)
+  answer = summaryText
   const merged = "old input\n\nAnother language model started to solve this problem and produced a summary of its thinking process. " +
     "use the information in this summary to assist with your own analysis:\n" + answer
   answer = "done"
@@ -150,7 +219,7 @@ try {
   assert.equal(pin().pending.token, pendingToken)
   assert.equal(submitted.length, attempts)
   await ask("OH 确认清除 " + id)
-  for (rejection of [400,401,403,422,429,500,503]) {
+  for (rejection of [400,401,403,413,422,429,500,503]) {
     await ask("reject", 400)
     assert.equal(Boolean(pin().pending), rejection >= 500)
     if (rejection >= 500) await ask("OH 确认清除 " + id)
@@ -178,10 +247,23 @@ try {
   writeFileSync(rules, prose)
   await ask("sync rules")
   assert(submitted.at(-1).includes(prose))
+  writeFileSync(rules, prose.replace("\n", "\r\n") + "\r\n")
+  history.unshift({ kind: "CondensationEvent", id: "compressed" })
+  await ask("same rules after upgrade")
+  assert.equal(submitted.at(-1), "same rules after upgrade")
+  const bindingPath = join(folder, hash("fixture") + ".json")
+  const legacy = JSON.parse(readFileSync(bindingPath))
+  legacy.pins[hash(session)].synced = { hash: hash(readFileSync(rules, "utf8")) }
+  writeFileSync(bindingPath, JSON.stringify(legacy))
+  await ask("migrate raw hash")
+  assert.equal(submitted.at(-1), "migrate raw hash")
+  assert.equal(pin().synced.hash, hash(prose))
   const rawRules = "Never log a password: ask first\nsecret: 禁止提交\n密码 password: 不要写入日志\nUse Bearer authentication\nPGPASSWORD=hunter2abc"
   writeFileSync(rules, rawRules)
   await ask("updated rules")
   assert(submitted.at(-1).includes(rawRules))
+  await ask("unchanged after edit")
+  assert.equal(submitted.at(-1), "unchanged after edit")
   rmSync(rules)
   const heading = "C:\\Users\\John Doe\\.codex\\AGENTS.md instructions"
   await ask(heading + "\nprivate", 400)
@@ -213,7 +295,7 @@ try {
   const catalog = JSON.parse(submitted.at(-1).split("\n").at(-1))
   assert.equal(catalog.schemas.lookup.properties.api_key.anyOf.length, 2)
   await ask("解释 <permissions> 标签")
-  for (const sample of ["AGENTS.md\nsrc\nLICENSE", "  if (a < b) return\r\n  "]) {
+  for (const sample of ["AGENTS.md\nsrc\nLICENSE", "  if (a < b) return\r\n  ", "AGENTS.md\nif (a < b)", "解释 <permissions>abc</permissions> 的作用"]) {
     await ask(sample)
     assert.equal(submitted.at(-1), sample)
   }
@@ -227,6 +309,11 @@ try {
   assert.match(await ask(compact), /Await the existing/)
   assert.equal(pin().call.id, waiting)
   assert.equal(submitted.length, count)
+  rejection = 413
+  await ask("oversized", 400, { tools, messages: [{ role: "tool", tool_call_id: call.id, content: "large" }] })
+  assert.equal(pin().call.id, waiting)
+  assert(!pin().pending)
+  rejection = undefined
   const content = [{type: "text", text: " M docs/AGENTS.md\n?? demo.txt\nDB_TOKEN=sampleSecret"}]
   await ask("result", 200, { tools, messages: [{ role: "tool", tool_call_id: call.id, content }] })
   assert.match(submitted.at(-1), /demo\.txt/)
@@ -282,5 +369,5 @@ try {
     if (previous[key] === undefined) delete process.env[key]
     else process.env[key] = previous[key]
   }
-  rmSync(root, { recursive: true, force: true })
+  if (!process.versions.bun) rmSync(root, { recursive: true, force: true })
 }
