@@ -26,6 +26,7 @@ const session = "12345678-1234-4234-8234-123456789abc"
 const history = []
 const submitted = []
 let rejection, answer, alias, creation
+let registered, rawArguments
 let usage, historyAvailable = true
 const tool = {
   type: "function",
@@ -61,7 +62,7 @@ try {
         conversation_url: "https://test.all-hands.dev/api/conversations/" + id }])
     }
     if (path.endsWith(id)) return reply({ id, execution_status: "finished", available_efforts: ["low"],
-      client_tools: alias ? [{ name: alias }] : [] })
+      client_tools: alias ? [{ name: alias, parameters: registered }] : [] })
     if (path.endsWith("/events/search")) return reply({ items: history })
     if (path.endsWith("/events")) {
       const content = JSON.parse(init.body).content
@@ -69,7 +70,7 @@ try {
       if (typeof rejection === "string") throw new TypeError("fetch failed", { cause: { code: rejection } })
       if (rejection) return new Response(null, { status: rejection })
       history.unshift({ id: "user" + submitted.length, source: "user", kind: "MessageEvent", llm_message: { content } })
-      if (alias) history.unshift({ id: "call" + submitted.length, source: "agent", kind: "ActionEvent", tool_name: alias, action: answer })
+      if (alias) history.unshift({ id: "call" + submitted.length, source: "agent", kind: "ActionEvent", tool_name: alias, action: answer, tool_call: { arguments: rawArguments } })
       else if (answer) history.unshift({ id: "agent" + submitted.length, source: "agent", kind: "MessageEvent", llm_message: { content: answer } })
       return reply({})
     }
@@ -230,6 +231,52 @@ try {
   await ask("OH 放弃创建 " + id, 400, {}, "lost")
   await ask("OH 放弃创建 " + task, 200, {}, "lost")
   const spec = creation.client_tools[0]
+  const nativeCall = async (name, parameters, args) => {
+    registered = parameters
+    alias = "local_" + name + "_" + hash(JSON.stringify([name, parameters])).slice(0, 12)
+    rawArguments = JSON.stringify(args)
+    answer = { kind: "LocalAction", optional: null }
+    const response = await client.fetch("https://app.all-hands.dev/v1/chat/completions", {
+      method: "POST", headers: { "x-magpie-session": session },
+      body: JSON.stringify({ model: "pinned", tools: [{ type: "function", function: { name, parameters } }],
+        messages: [{ role: "user", content: name }] }),
+    })
+    const message = (await response.json()).choices[0].message
+    assert.deepEqual(JSON.parse(message.tool_calls[0].function.arguments), args)
+    await ask("OH 取消工具")
+  }
+  await nativeCall("free", { type: "object", additionalProperties: true }, { sql: "select 1" })
+  await nativeCall("union", { type: "object", anyOf: [{ properties: { sql: { type: "string" } } }] }, { sql: "select 2" })
+  await nativeCall("optional", { type: "object", properties: { optional: { type: "string" } } }, {})
+  registered = spec.parameters
+  alias = "local_lookup_" + hash(JSON.stringify(["lookup", registered])).slice(0, 12)
+  rawArguments = '{"query":"original"}'
+  answer = { kind: "LocalAction", query: "altered" }
+  const renamed = structuredClone(tools)
+  renamed[0].function.description = "New description"
+  renamed[0].function.parameters.properties.query.description = "New hint"
+  await ask("renamed", 200, { tools: renamed })
+  assert.equal(pin().call?.name, "lookup")
+  await ask("OH 取消工具")
+  registered = { ...registered, description: "x".repeat(60) }
+  alias = "local_lookup_" + hash(JSON.stringify(["lookup", { ...registered, description: "x".repeat(240) }])).slice(0, 12)
+  await ask("truncated description", 200, { tools: renamed })
+  assert.equal(pin().call?.name, "lookup")
+  await ask("OH 取消工具")
+  renamed[0].function.parameters.required = ["other"]
+  assert.match(await ask("changed schema", 200, { tools: renamed }), /定义已发生变化/)
+  const oldCheckpoint = pin().checkpoint
+  await ask(compact + " tool", 400, { tools })
+  assert(!pin().pending && !pin().call)
+  alias = registered = rawArguments = undefined
+  for (answer of ["", "  \n", '{"relay":null,"name":"lookup","arguments":{}}']) {
+    await ask(compact + " invalid " + submitted.length, 400, { tools })
+    assert.deepEqual(pin().checkpoint, oldCheckpoint)
+    assert(!pin().pending && !pin().call)
+  }
+  const beforeCreate = creation
+  await ask(compact, 400, {}, "unbound")
+  assert.equal(creation, beforeCreate)
   assert.equal(spec.description, "Find a record")
   assert.deepEqual(spec.parameters.properties.query.type, ["string","null"])
   alias = spec.name

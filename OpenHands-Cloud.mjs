@@ -740,15 +740,45 @@ function prepareTurn(text, tools, skills, round) {
   return { text: sections.join("\n\n"), nativeText: sections.slice(0,-1).join("\n\n"), token, round }
 }
 
-function toolAlias(name, parameters, legacy = false) {
-  return "local_" + name.replace(/[^\w-]/g, "_").slice(0, 39) + "_" + digest(JSON.stringify([name, schemaShape(parameters, 0, legacy)])).slice(0, 12)
+function toolAlias(name, parameters, mode = "stable") {
+  const structure = schemaShape(parameters, 0, mode === "legacy", mode === "stable" ? 0 : 240)
+  return "local_" + name.replace(/[^\w-]/g, "_").slice(0, 39) + "_" + digest(JSON.stringify([name, structure])).slice(0, 12)
 }
 
-function registeredAlias(name, parameters, aliases) {
+function registeredAlias(name, parameters, registered, tools) {
   const alias = toolAlias(name, parameters)
-  if (aliases.has(alias)) return alias
-  const old = toolAlias(name, parameters, true)
-  return aliases.has(old) ? old : undefined
+  for (const candidate of [alias, toolAlias(name, parameters, "described")]) {
+    if (registered.some(spec => spec.name === candidate)) return candidate
+  }
+  const legacy = toolAlias(name, parameters, "legacy")
+  const prefix = alias.slice(0, -12)
+  const matches = registered.filter(spec => spec.name?.startsWith(prefix) && /^[a-f0-9]{12}$/.test(spec.name.slice(prefix.length)))
+  if (matches.length !== 1) return
+  const spec = matches[0]
+  if (!spec.parameters) return spec.name === legacy ? legacy : undefined
+  if (toolAlias(name, spec.parameters) !== alias) return
+  if (toolAlias(name, spec.parameters, "described") === spec.name) return spec.name
+  if (!/^[\w-]{1,38}$/.test(name) || [...tools.keys()].some(other => other !== name && other.replace(/[^\w-]/g, "_").slice(0, 39) === name)) return
+  if ([16, 60].includes(spec.parameters.description?.length) || spec.description === "Client function " + name) return spec.name
+}
+
+function nativeArguments(event, schema) {
+  const raw = event.tool_call?.arguments
+  let args
+  try { args = typeof raw === "string" ? JSON.parse(raw) : raw }
+  catch { throw new ToolError("工具参数不是合法 JSON。") }
+  const fallback = raw === undefined
+  if (fallback) args = event.action
+  checkTool(args && typeof args === "object" && !Array.isArray(args), "工具参数必须为对象。")
+  const properties = schema.properties ?? {}
+  const open = schema.additionalProperties || schema.anyOf || schema.oneOf || schema.allOf || schema.patternProperties
+  return Object.fromEntries(Object.entries(args).filter(([key]) => {
+    if (Object.hasOwn(properties, key)) return true
+    if (fallback && key === "kind") return false
+    if (!open && ["summary", "security_risk"].includes(key)) return false
+    checkTool(schema.additionalProperties !== false || schema.patternProperties, "工具不允许未声明的参数。")
+    return true
+  }))
 }
 
 function launchOptions(settings, tools, text) {
@@ -824,7 +854,7 @@ async function collect(server, pending, signal, report, seen, tools, recoveryId)
       emptySince = undefined
       idleSince = undefined
     }
-    if (finished.has(status) || report || pending.native) {
+    if (finished.has(status) || report || pending.native || pending.checkpoint) {
       const rows = await server.events(pending, signal, previous)
       previous = rows
       const marker = pending.anchor ? rows.findIndex(event => event.id === pending.anchor) : rows.length
@@ -843,24 +873,14 @@ async function collect(server, pending, signal, report, seen, tools, recoveryId)
         requireState(users.length === 1 && digest(messageText(user.llm_message?.content)) === pending.text, "检测到其他输入，请先在网页核对会话。")
         const replies = changes.slice(changes.indexOf(user) + 1)
         const actions = replies.filter(event => event.kind === "ActionEvent" && event.source === "agent" &&
-          event.action && typeof event.action === "object" && event.tool_name?.startsWith("local_"))
+          (pending.checkpoint || event.action && typeof event.action === "object") && event.tool_name?.startsWith("local_"))
         if (actions.length) {
           if (!finished.has(status)) requireState(await server.interrupt(pending) || finished.has(await server.status()), "工具已分发，但云端尚未停止。请核对。")
+          checkTool(!pending.checkpoint, "压缩期间收到工具调用，未执行。")
           const calls = actions.filter(event => event.llm_response_id === actions[0].llm_response_id).map(event => {
-            const aliases = new Set([event.tool_name])
-            const match = [...tools].find(([name, parameters]) => registeredAlias(name, parameters, aliases))
+            const match = [...tools].find(([name, parameters]) => registeredAlias(name, parameters, server.registered, tools) === event.tool_name)
             checkTool(match && pending.native?.includes(event.tool_name), "本地工具已禁用或定义已发生变化，已拦截。")
-            const raw = event.tool_call?.arguments
-            let parsed
-            try { parsed = typeof raw === "string" ? JSON.parse(raw) : raw }
-            catch { throw new ToolError("工具参数不是合法 JSON。") }
-            const properties = match[1].properties ?? {}
-            const args = Object.fromEntries(Object.keys(properties).flatMap(key => {
-              if (key !== "kind" && Object.hasOwn(event.action, key)) return [[key, event.action[key]]]
-              if (parsed && Object.hasOwn(parsed, key)) return [[key, parsed[key]]]
-              return []
-            }))
-            return makeCall(match[0], args, tools)
+            return makeCall(match[0], nativeArguments(event, match[1]), tools)
           })
           return calls
         }
@@ -882,8 +902,9 @@ async function collect(server, pending, signal, report, seen, tools, recoveryId)
             if (event.kind === "MessageEvent") return messageText(event.llm_message?.content ?? [])
             if (event.action?.kind === "FinishAction") return event.action.message
           }).filter(Boolean).join("\n\n")
-          if (result) return result
+          if (result.trim()) return result
           emptySince ??= Date.now()
+          if (pending.checkpoint && Date.now() - emptySince >= 4500) throw new ToolError("云端未返回有效摘要。")
           if (Date.now() - emptySince >= 4500) return "云端已结束或暂停，本轮没有文字回复。请在网页核对执行结果，勿重复执行。"
         }
       }
@@ -1092,7 +1113,8 @@ async function route(auth, request, body, directory, signal, active, settings, r
     }
   }
   requireState(toolResult || text.trim(), "没有可转发的用户文本，已过滤本地指令。")
-  const checkpointRequest = text.startsWith("You are performing a CONTEXT CHECKPOINT COMPACTION.")
+  const checkpointRequest = text.trimStart().startsWith("You are performing a CONTEXT CHECKPOINT COMPACTION.")
+  requireState(!checkpointRequest || pin?.id, "当前线程未绑定云端历史，无法压缩，未创建会话。")
   if (checkpointRequest && pin?.call) {
     const summary = "OpenHands Cloud retains the conversation. Await the existing client tool results. Do not repeat the calls."
     storage.update(records => {
@@ -1325,8 +1347,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
         if (profile) await server.status()
         await server.effort(effort, Boolean(pin.effort))
       }
-      const aliases = new Set(server.registered.map(item => item.name))
-      const native = [...tools].map(([name, params]) => registeredAlias(name, params, aliases)).filter(Boolean)
+      const native = checkpointRequest ? [] : [...tools].map(([name, params]) => registeredAlias(name, params, server.registered, tools)).filter(Boolean)
       if (native.length && native.length === tools.size) turn.text = turn.nativeText ?? turn.text
       const rows = await server.events(null, signal, [], 1)
       requireState(!rows.length || rows[0]?.id, "缺少事件 ID，已停止。")
@@ -1390,9 +1411,22 @@ async function route(auth, request, body, directory, signal, active, settings, r
     let answer, toolError
     try {
       const result = await collect(server, pending, signal, report, seen, tools, recovery ? pin.id : undefined)
+      if (pending.checkpoint) {
+        checkTool(typeof result === "string" && result.trim() && !/^(?:\x60{3}(?:json)?\s*)?\{[\s\S]*"relay"\s*:/i.test(result.trim()), "压缩未返回纯文本摘要。")
+      }
       answer = Array.isArray(result) ? result : parseReply(result, pending, tools)
+      checkTool(!pending.checkpoint || typeof answer === "string", "压缩期间禁止本地工具调用。")
     } catch (error) {
       if (!(error instanceof ToolError)) throw error
+      if (pending.checkpoint) {
+        inFlight = undefined
+        storage.update(records => {
+          const current = records[thread]
+          requireState(current?.pending?.token === pending.token, "压缩状态已变化，已停止。")
+          delete current.pending
+        })
+        throw new PinError("压缩失败，保留原检查点。" + error.message)
+      }
       toolError = error.message
       answer = "本轮工具请求未执行：" + error.message + " 请让模型修正后重试。"
     }
