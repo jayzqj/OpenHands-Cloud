@@ -56,6 +56,7 @@ try {
     if (path.endsWith("/events")) {
       const content = JSON.parse(init.body).content
       submitted.push(content[0].text)
+      if (typeof rejection === "string") throw new TypeError("fetch failed", { cause: { code: rejection } })
       if (rejection) return new Response(null, { status: rejection })
       history.unshift({ id: "user" + submitted.length, source: "user", kind: "MessageEvent", llm_message: { content } })
       if (alias) history.unshift({ id: "call" + submitted.length, source: "agent", kind: "ActionEvent", tool_name: alias, action: answer })
@@ -134,6 +135,21 @@ try {
   assert.equal((await limits("fixture"))[0].limit.context, 512000)
   assert.equal((await limits("other"))[0].limit.context, 128000)
   usage = undefined
+  for (rejection of ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"]) {
+    assert.match(await ask("offline", 400), /未能建立/)
+    assert(!pin().pending)
+  }
+  rejection = "ECONNRESET"
+  await ask("uncertain", 400)
+  const pendingToken = pin().pending.token
+  const attempts = submitted.length
+  assert.match(await ask("again", 400), /OH 取回/)
+  const recoveryStart = performance.now()
+  assert((await ask("OH 取回", 400)).includes("OH 确认清除 " + id))
+  assert(performance.now() - recoveryStart < 15000)
+  assert.equal(pin().pending.token, pendingToken)
+  assert.equal(submitted.length, attempts)
+  await ask("OH 确认清除 " + id)
   for (rejection of [400,401,403,422,429,500,503]) {
     await ask("reject", 400)
     assert.equal(Boolean(pin().pending), rejection >= 500)

@@ -810,15 +810,19 @@ function publicName(name) {
   return typeof name === "string" && /^[\w./:-]{1,160}$/.test(name) ? name : "未命名"
 }
 
-async function collect(server, pending, signal, report, seen, tools) {
+async function collect(server, pending, signal, report, seen, tools, recoveryId) {
   let heartbeat = Date.now()
   let emptySince
+  let idleSince
   let previous = []
   const deadline = Date.now() + 600000
   while (Date.now() < deadline) {
     const status = await server.status()
     checkStatus(status)
-    if (!finished.has(status)) emptySince = undefined
+    if (!finished.has(status)) {
+      emptySince = undefined
+      idleSince = undefined
+    }
     if (finished.has(status) || report || pending.native) {
       const rows = await server.events(pending, signal, previous)
       previous = rows
@@ -826,6 +830,13 @@ async function collect(server, pending, signal, report, seen, tools) {
       requireState(marker >= 0, "云端事件已超出核对范围，请在网页确认结果。")
       const changes = rows.slice(0, marker).reverse()
       const users = changes.filter(event => event.source === "user" && event.kind === "MessageEvent")
+      if (recoveryId && finished.has(status) && !users.length) {
+        idleSince ??= Date.now()
+        if (Date.now() - idleSince >= 4500) {
+          const note = changes.length ? "云端有其他事件，未找到本次用户消息。" : "云端空闲，未发现本次提交的新事件。"
+          throw new PinError(note + "未重发，待核对标记仍保留。请先查看云端对话；仅在确认无需取回时发送 OH 确认清除 " + recoveryId)
+        }
+      } else idleSince = undefined
       if (users.length) {
         const user = users[0]
         requireState(users.length === 1 && digest(messageText(user.llm_message?.content)) === pending.text, "检测到其他输入，请先在网页核对会话。")
@@ -1207,7 +1218,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
   const recovery = ["取回","recover"].includes(action)
   requireState(!active.has(thread), "本线程正在执行，请等待。")
   if (recovery) requireState(pin.pending, "没有待取回的请求。")
-  else requireState(!pin?.pending, "上次发送状态待核对，已阻止重发。请先用 OH 取回。")
+  else requireState(!pin?.pending, "上次提交是否成功尚未确认，本次未再次发送。请在原线程单独发送 OH 取回 核对云端记录。")
   let turn
   const fingerprint = toolResult ? digest("tool:" + last.tool_call_id) :
     digest(JSON.stringify(messages.filter(message => message.role === "user").map(message => message.content)))
@@ -1327,12 +1338,15 @@ async function route(auth, request, body, directory, signal, active, settings, r
       inFlight = pending
       try { await server.send(turn.text) }
       catch (error) {
-        if (rejected.has(error.status)) {
+        const code = error.cause?.code ?? error.code
+        const notConnected = ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"].includes(code)
+        if (rejected.has(error.status) || notConnected) {
           inFlight = undefined
           storage.update(records => {
             const current = records[thread]
             if (current?.pending?.token === pending.token) delete current.pending
           })
+          if (notConnected) throw new PinError("未能建立云端连接，消息未发出。请检查网络后重试。")
         }
         throw error
       }
@@ -1340,7 +1354,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
     }
     let answer, toolError
     try {
-      const result = await collect(server, pending, signal, report, seen, tools)
+      const result = await collect(server, pending, signal, report, seen, tools, recovery ? pin.id : undefined)
       answer = Array.isArray(result) ? result : parseReply(result, pending, tools)
     } catch (error) {
       if (!(error instanceof ToolError)) throw error
