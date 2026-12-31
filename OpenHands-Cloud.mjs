@@ -16,7 +16,7 @@ const switches = [
   { key: "native_tools", label: "新会话注册原生客户端工具", default: true, description: "新建时向云端注册精简工具定义，支持同轮多工具。关闭后新会话使用兼容协议，不改变已有注册。" },
   { key: "show_progress", label: "显示执行过程", default: true, description: "显示会话、模型、技能与工具状态，不附加原始命令和结果。关闭不影响执行。" },
   { key: "auto_create", label: "新对话自动创建云端会话", default: true, description: "首条任务可能消耗会话额度。关闭后请先用 OH 绑定。" },
-  { key: "free_only", label: "只显示免费模型", default: false, filtersModels: true, description: "只允许云端标记免费的已保存配置，不免除沙箱费用和会话额度。" },
+  { key: "free_only", label: "只显示免费模型", default: false, filtersModels: true, description: "只允许云端标记免费的模型，不免除沙箱费用和会话额度。" },
   { key: "sync_rules", label: "同步全局规则", default: true, description: "AGENTS.md 全文在云端历史可见。首次、修改或检测到压缩时同步。" },
   { key: "local_tools", label: "允许客户端工具和 MCP", default: true, description: "本地执行，过滤后的结果会发往云端。请保留客户端审批。" },
   { key: "local_skills", label: "允许按需加载本地技能", default: true, description: "将显式选中的技能文本发往云端，不上传整个技能目录。" },
@@ -108,9 +108,13 @@ async function catalogOf(api) {
   return models
 }
 
-async function profiles(api, freeOnly, listing = false) {
-  const data = await api("/api/v1/settings/profiles")
-  const catalog = freeOnly ? await catalogOf(api) : listing ? await catalogOf(api).catch(() => new Map()) : new Map()
+async function profiles(api, freeOnly, requested) {
+  const [data, catalog] = await Promise.all([
+    api("/api/v1/settings/profiles"),
+    freeOnly || requested?.startsWith("catalog-") ? catalogOf(api) :
+      requested ? new Map() : catalogOf(api).catch(() => new Map()),
+  ])
+  const saved = new Set()
   const options = new Map()
   for (const item of data.profiles ?? []) {
     if (!item.name || !item.model || typeof item.name !== "string" || typeof item.model !== "string") continue
@@ -118,7 +122,13 @@ async function profiles(api, freeOnly, listing = false) {
     if (freeOnly && !free) continue
     const slug = item.model.toLowerCase().replace(/[^a-z0-9.-]+/g, "-").slice(0, 70)
     const id = slug + "-" + digest(item.name).slice(0, 10)
-    options.set(id, { ...item, free })
+    saved.add(item.model)
+    options.set(id, { name: item.name, model: item.model, free })
+  }
+  for (const [model, free] of catalog) {
+    if (freeOnly && !free) continue
+    const id = "catalog-" + model.slice("openhands/".length)
+    if (!saved.has(model) || requested === id) options.set(id, { model, free })
   }
   return options
 }
@@ -135,7 +145,8 @@ async function startThread(api, storage, thread, existing, profile, signal, repo
     report?.("正在创建云端会话")
     let task
     try {
-      task = await api(conversations, { public: false, llm_profile: profile?.name, ...setup.request }, true)
+      const choice = profile?.name ? { llm_profile: profile.name } : { llm_model: profile?.model }
+      task = await api(conversations, { public: false, ...choice, ...setup.request }, true)
     } catch (error) {
       if ([400,401,403,422,429].includes(error.status)) storage.update(records => {
         if (records[thread]?.creating === "unknown") records[thread].creating = "failed"
@@ -326,13 +337,13 @@ async function connect(api, id, signal, report) {
     stateInfo = data
     return data.run_active && finished.has(data.execution_status) ? "running" : data.execution_status
   }
-  const events = async (pending, readSignal = signal, previous = []) => {
+  const events = async (pending, readSignal = signal, previous = [], limit = 12) => {
     const rows = new Map()
     const overlap = previous[19]?.id
     const pages = new Set()
     let page
     do {
-      const data = await json(base + "/events/search?sort_order=TIMESTAMP_DESC&limit=100&exclude_full_state=true" +
+      const data = await json(base + "/events/search?sort_order=TIMESTAMP_DESC&limit=" + limit + "&exclude_full_state=true" +
         (page ? "&page_id=" + encodeURIComponent(page) : ""), auth, readSignal)
       requireState(Array.isArray(data.items), "无法核对云端消息顺序。")
       for (const row of data.items) {
@@ -370,13 +381,30 @@ async function connect(api, id, signal, report) {
   const select = async profile => {
     const endpoint = base + "/model_router"
     const router = await json(endpoint, auth, signal)
-    if (router.selection?.mode === "manual" && router.selection.manual_route_name === profile.name) return
-    if (!router.routes?.some(route => route.name === profile.name)) {
-      await json(endpoint + "/routes", auth, signal, { profile_name: profile.name, route_name: profile.name })
+    const routes = router.routes ?? []
+    const matches = routes.filter(route => route.model === profile.model)
+    const named = profile.name && routes.find(route => route.name === profile.name && (!route.model || route.model === profile.model))
+    const route = named || (matches.length === 1 && matches[0])
+    if (route) {
+      if (router.selection?.mode === "manual" && router.selection.manual_route_name === route.name) return
+      const selection = { mode: "manual", manual_route_name: route.name }
+      const updated = await json(endpoint, auth, signal, { selection }, true, "PATCH")
+      requireState(updated.selection?.mode === "manual" && updated.selection.manual_route_name === route.name, "云端未确认路由，未发送任务。")
+      return
     }
-    const selection = { mode: "manual", manual_route_name: profile.name }
-    const updated = await json(endpoint, auth, signal, { selection }, true, "PATCH")
-    requireState(updated.selection?.mode === "manual" && updated.selection.manual_route_name === profile.name, "云端未确认路由，未发送任务。")
+    if (!routes.length && !router.enabled && stateInfo.agent?.llm?.model === profile.model) return
+    if (profile.name) {
+      await api(conversations + "/" + id + "/switch_profile", { profile_name: profile.name })
+      const updated = await json(endpoint, auth, signal)
+      requireState(updated.selection?.mode === "manual" && updated.routes?.some(item =>
+        item.name === updated.selection.manual_route_name && item.model === profile.model), "云端未确认配置，未发送任务。")
+      return
+    }
+    requireState(!router.enabled && Array.isArray(router.routes) && !routes.length,
+      "直接切换会替换现有路由，已停止。请在 Cloud 保存目标模型配置后刷新并选择该配置，或使用新对话。")
+    await json(base + "/switch_llm", auth, signal, { llm: { model: profile.model } })
+    const current = await status()
+    requireState(finished.has(current) && stateInfo.agent?.llm?.model === profile.model, "未确认目标模型，未发送任务。")
   }
   const effort = async value => {
     const allowed = stateInfo.available_efforts?.map(item => item.value ?? item.id ?? item) ?? []
@@ -785,7 +813,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
   }
   if (action === "用量") return (await accountUsage(api)).windows.map(item => item.name + "：" + item.display).join("\n")
   if (action === "模型") return [...await catalogOf(api)].filter(([,free]) => free || !settings.free_only)
-    .map(([name,free]) => name + (free ? "（免费）" : "")).join("\n") + "\n目录不代表账号权限。请在 Cloud 保存配置后刷新。"
+    .map(([name,free]) => name + (free ? "（免费）" : "")).join("\n") + "\n目录不代表账号权限。请在供应商页面重新获取模型。"
   if (action === "重置创建") {
     storage.update(records => {
       requireState(records[thread]?.creating === "failed" && !active.has(thread), "仅允许重置明确失败的创建任务。结果不明请核对后手动绑定。")
@@ -916,7 +944,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
     if (toolResult) report?.("收到本地工具结果：" + publicName(pin.call.name))
     let profile
     if (!recovery && (model !== "pinned" || settings.free_only)) {
-      profile = (await profiles(api, settings.free_only)).get(model)
+      profile = (await profiles(api, settings.free_only, model)).get(model)
       requireState(profile, "模型不可用或被免费筛选拦截，请刷新模型列表。")
     }
     if (!pin?.id) {
@@ -941,7 +969,7 @@ async function route(auth, request, body, directory, signal, active, settings, r
       }
       const native = [...tools].map(([name, params]) => toolAlias(name, params)).filter(alias => server.registered.some(item => item.name === alias))
       if (native.length && native.length === tools.size) turn.text = turn.nativeText ?? turn.text
-      const rows = await server.events()
+      const rows = await server.events(null, signal, [], settings.sync_rules && pin.rules ? 100 : 1)
       requireState(!rows.length || rows[0]?.id, "缺少事件 ID，已停止。")
       const synced = settings.sync_rules && pin.rules ? syncRules(pin, rows, turn) : undefined
       pending = { token: turn.token, round: turn.round, anchor: rows[0]?.id ?? null, text: digest(turn.text), fingerprint, synced, profile: model }
@@ -1122,10 +1150,11 @@ export async function OpenHandsCloud({ magpie } = {}) {
         if (!auth?.key) return {}
         const { free_only } = settings()
         const models = {}
-        const options = await profiles(cloud(auth.key, AbortSignal.timeout(15000)), free_only, true)
+        const options = await profiles(cloud(auth.key, AbortSignal.timeout(15000)), free_only)
         for (const [id, item] of options) {
           models[id] = {
-            id, name: item.model + (item.free ? "（免费）" : "") + " · " + item.name, providerID: provider,
+            id, name: item.model.replace(/^openhands\//, "") + (item.free ? "（免费）" : "") +
+              (item.name && !item.model.endsWith("/" + item.name) ? " · " + item.name : ""), providerID: provider,
             api: { id, url: app + "/v1", npm: "@ai-sdk/openai-compatible" },
             tool_call: true, attachment: false, temperature: false,
             capabilities: { toolcall: true, attachment: false, temperature: false },
