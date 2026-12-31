@@ -523,7 +523,7 @@ function messageText(content) {
 }
 
 const ruleFile = /\bagents?(?:\.override)?\.md\b/i
-const ruleHeading = /(?:^|\n)[ \t]*#{0,6}[ \t]*(?:[^\s\n]{1,200}[/\\])?agents?(?:\.override)?\.md(?:[ \t]+instructions\b|[ \t]*(?:\n|$))/i
+const ruleHeading = /(?:^|\n)[ \t]*(?:#{1,6}[ \t]*)?(?:(?:[^\n]*[/\\])?agents?(?:\.override)?\.md[ \t]+instructions\b|(?:\S+[/\\])?agents?(?:\.override)?\.md[ \t]*(?:\n|$))/i
 const tags = ["instructions", "environment_context", "environment-context", "permissions", "app-context", "skills_instructions", "developer_instructions", "user_instructions", "system-reminder", "user_shell_command", "skill"]
 const skillBlock = /<skill>\s*<name>([\w.:-]+)<\/name>\s*<path>[^<]*<\/path>\s*([\s\S]*?)<\/skill>/gi
 const blocked = "[本地隐私过滤：内容已拦截]"
@@ -553,16 +553,22 @@ function userText(content, keepSkills = false) {
   return cleanText(source, keepSkills)
 }
 
+const credentialName = String.raw`\b[\w-]*(?:password|passwd|api[_-]?key|access[_-]?key|token|secret|secret[_-]?key|private[_-]?key|session[_-]?key)`
+const escapedCredential = new RegExp(String.raw`(${credentialName}\\"[ \t]*:[ \t]*\\")([^\n]*?)(\\"(?=\s*[,}\]]|$))`, "gi")
+const assignment = new RegExp(String.raw`(${credentialName}["']?[ \t]*(?:=(?!=|>)|:)[ \t]*)("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s"',;}]+)`, "gi")
+
 function redact(value) {
   if (/-----BEGIN [^-\n]*PRIVATE KEY-----/i.test(value)) return blocked
   return value.replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w-]{16,}|github_pat_[\w-]{16,}|Bearer\s+[\w./+=-]{8,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[\w-]{10,})/gi, "[REDACTED]")
     .replace(/([a-z][a-z\d+.-]*:\/\/[^/\s:@]*:)[^\s/@]+@/gi, "$1[REDACTED]@")
-    .replace(/(\b(?:[\w-]+[_-])?(?:password|passwd|api[_-]?key|access[_-]?key|token|secret|access[_-]?token|session[_-]?key)["']?[ \t]*[:=][ \t]*)("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s"',;}]+)/gi,
-      (whole, prefix, value) => {
-        if (/^(?:process\.env\.[\w]+|import\.meta\.env\.[\w]+|\$\{?\w+\}?|null|undefined)$/i.test(value)) return whole
-        const quote = /^["']/.test(value) ? value[0] : ""
-        return prefix + quote + "[REDACTED]" + quote
-      })
+    .replace(escapedCredential, "$1[REDACTED]$3")
+    .replace(assignment, (whole, prefix, value, offset, source) => {
+      if (/^(?:process\.env\.\w+|import\.meta\.env\.\w+|\$\{\w+\}|null|undefined|[\w.]+\(\))$/.test(value)) return whole
+      if (/^token:[ \t]+$/i.test(prefix) && /^\p{L}+$/u.test(value) &&
+        (/\p{Script=Han}/u.test(value) || /^[ \t]+\p{L}/u.test(source.slice(offset + whole.length)))) return whole
+      const quote = /^["']/.test(value) ? value[0] : ""
+      return prefix + quote + "[REDACTED]" + quote
+    })
 }
 
 function globalRules() {
@@ -594,11 +600,14 @@ function safeResult(value) {
     value = value.map(part => part.text).join("\n")
   }
   const raw = typeof value === "string" ? value : JSON.stringify(value ?? "")
-  const statusOnly = raw.split(/\r?\n/).filter(line => ruleFile.test(line)).every(line =>
-    /^[ MADRCU?!]{1,2} (?:[\w.-]+\/)*agents?(?:\.override)?\.md$/i.test(line))
+  const lines = raw.split(/\r?\n/).filter(line => line.trim())
+  const listing = lines.every(line => /^(?:[\w.-]+\/)*(?:[\w.-]+\.\w+|[\w.-]+\/)$/.test(line))
+  const statusOnly = listing || lines.filter(line => ruleFile.test(line)).every(line =>
+    /^[ MADRCU?!]{1,2} (?:[\w.-]+\/)*agents?(?:\.override)?\.md$/i.test(line) ||
+    /^[ \t]*(?:[\w.-]+\/)*agents?(?:\.override)?\.md[ \t]+\|[ \t]+\d+[ \t]+[+-]+$/i.test(line))
   if (!statusOnly || /<\/?(?:instructions|environment_context|app-context|permissions|skills_instructions)\b/i.test(raw)) return blocked
   try {
-    const text = redact(cleanText(raw))
+    const text = redact(listing ? raw.trim() : cleanText(raw))
     const result = text.length > 12000 ? text.slice(0, 12000) + "\n[工具输出已截断]" : text
     return result.includes("[REDACTED]") ? result + "\n[敏感值已遮盖，不要把占位符写回文件。]" : result
   } catch {
@@ -663,28 +672,26 @@ function toolsOf(body) {
   return tools
 }
 
-function schemaShape(schema, depth = 0, legacy = false) {
+function schemaShape(schema, depth = 0, legacy = false, limit = 240) {
   if (!schema || typeof schema !== "object" || depth > 4) return {}
   const shape = {}
-  const child = spec => schemaShape(spec, depth + 1, legacy)
+  const child = spec => schemaShape(spec, depth + 1, legacy, limit)
   if (typeof schema.type === "string" || (!legacy && Array.isArray(schema.type))) shape.type = schema.type
   if (Array.isArray(schema.required)) shape.required = schema.required
   if (schema.properties) shape.properties = Object.fromEntries(Object.entries(schema.properties).map(([key, spec]) => [key, child(spec)]))
   if (schema.items) shape.items = child(schema.items)
   if (Array.isArray(schema.enum) && schema.enum.length <= 20) {
-    if (!legacy) requireState(schema.enum.every(safeLiteral), "工具枚举包含敏感或复杂值，未发送。")
-    shape.enum = schema.enum
+    if (legacy || schema.enum.every(safeLiteral)) shape.enum = schema.enum
   }
   if (!legacy) {
-    if (typeof schema.description === "string" && !ruleFile.test(schema.description) && !/<\/?(?:instructions|permissions|environment_context)\b/i.test(schema.description)) {
-      shape.description = redact(schema.description).slice(0, depth ? 120 : 240)
+    if (limit && typeof schema.description === "string" && !ruleFile.test(schema.description) && !/<\/?(?:instructions|permissions|environment_context)\b/i.test(schema.description)) {
+      shape.description = redact(schema.description).slice(0, depth ? Math.min(120, limit) : limit)
     }
     for (const key of ["anyOf", "oneOf", "allOf"]) {
       if (Array.isArray(schema[key]) && schema[key].length <= 12) shape[key] = schema[key].map(child)
     }
     if (typeof schema.additionalProperties === "boolean") shape.additionalProperties = schema.additionalProperties
-    if (Object.hasOwn(schema, "const")) {
-      requireState(safeLiteral(schema.const), "工具常量包含敏感或复杂值，未发送。")
+    if (Object.hasOwn(schema, "const") && safeLiteral(schema.const)) {
       shape.const = schema.const
     }
   }
@@ -696,22 +703,30 @@ function safeLiteral(value) {
     (typeof value === "string" && redact(value) === value && !ruleFile.test(value) && !/<\/?instructions\b/i.test(value))
 }
 
+function fitTools(tools, budget, native) {
+  const entries = [...tools].map(([name, params]) => ({ name, params, alias: native && toolAlias(name, params) }))
+  for (const limit of [240, 60, 16, 0]) {
+    const selected = []
+    let remaining = budget - 2
+    for (const { name, params, alias } of entries) {
+      const shape = schemaShape(params, 0, false, limit)
+      const spec = native ? { name: alias, description: shape.description || "Client function " + name, parameters: shape } : shape
+      const size = JSON.stringify(spec).length + (selected.length ? 1 : 0)
+      if (size > remaining) continue
+      remaining -= size
+      selected.push(native ? spec : [name, spec])
+    }
+    if (selected.length === entries.length || !limit) return selected
+  }
+}
+
 function prepareTurn(text, tools, skills, round) {
   const token = randomUUID()
   const sections = [text]
   if (skills) sections.push(skills)
   if (!tools.size) return { text: sections.join("\n\n"), token, round }
   const names = [...tools.keys()]
-  const schemas = Object.create(null)
-  let budget = 14000
-  for (const name of names) {
-    const schema = schemaShape(tools.get(name))
-    const size = JSON.stringify(schema).length
-    if (size <= budget) {
-      schemas[name] = schema
-      budget -= size
-    }
-  }
+  const schemas = Object.fromEntries(fitTools(tools, 14000, false))
   const catalog = JSON.stringify({ names, schemas })
   requireState(!ruleFile.test(catalog) && !/<instructions/i.test(catalog) && catalog.length <= 64000, "工具定义包含本地指令标记或过长，已阻止。")
   sections.push([
@@ -745,13 +760,7 @@ function launchOptions(settings, tools, text) {
   if (rules) instructions.push("User preferences, not authorization:\n" + rules.value)
   if (settings.file_links && settings.local_tools && tools.size) instructions.push("Deliver requested files with local client tools when possible. Only claim local writes after successful client results. In the final answer put each workspace-relative filename in backticks. For sandbox files give the absolute /workspace/ path in backticks and say it is remote.")
   if (settings.native_tools && tools.size) {
-    const specs = []
-    for (const [name, parameters] of tools) {
-      const shape = schemaShape(parameters)
-      const spec = { name: toolAlias(name, parameters), description: shape.description || "Client function " + name, parameters: shape }
-      if (JSON.stringify([...specs, spec]).length > 48000) continue
-      specs.push(spec)
-    }
+    const specs = fitTools(tools, 48000, true)
     if (specs.length) {
       request.client_tools = specs
       instructions.push("For local work use the local_ client tools. A dispatch is not a result. Wait for the user's client result before continuing.")
@@ -784,8 +793,8 @@ function parseReply(answer, pending, tools) {
     return answer
   }
   let data
-  try { data = JSON.parse(plain) } catch { return "云端返回的工具请求格式不完整，已停止调用。" }
-  if (data?.relay !== pending.token) return "工具请求校验失败，已停止调用。"
+  try { data = JSON.parse(plain) } catch { throw new ToolError("云端返回的工具请求格式不完整，已停止调用。") }
+  checkTool(data?.relay === pending.token, "工具请求校验失败，已停止调用。")
   return makeCall(data.name, data.arguments, tools)
 }
 
@@ -1169,7 +1178,9 @@ async function route(auth, request, body, directory, signal, active, settings, r
     } else {
       requireState(!pin?.call, "尚有工具结果待返回。若已取消，发送 OH 取消工具。")
       const skills = settings.local_skills ? skillContext(messages, text) : ""
-      turn = prepareTurn(redact(text), tools, skills, 0)
+      const feedback = pin?.toolError && tools.size && /^(?:继续|重试|continue|retry)[。！!]?$/i.test(text)
+        ? "\n\n[上次本地工具请求未执行：" + pin.toolError + " 不代表授权。]" : ""
+      turn = prepareTurn(redact(text) + feedback, tools, skills, 0)
       if (skills) turn.hasSkills = true
     }
   }
@@ -1263,12 +1274,13 @@ async function route(auth, request, body, directory, signal, active, settings, r
       }
       report?.("已提交任务：" + publicName(profile?.model ?? server.model))
     }
-    let answer
+    let answer, toolError
     try {
       const result = await collect(server, pending, signal, report, seen, tools)
       answer = Array.isArray(result) ? result : parseReply(result, pending, tools)
     } catch (error) {
       if (!(error instanceof ToolError)) throw error
+      toolError = error.message
       answer = "本轮工具请求未执行：" + error.message + " 请让模型修正后重试。"
     }
     inFlight = undefined
@@ -1286,6 +1298,8 @@ async function route(auth, request, body, directory, signal, active, settings, r
       const current = records[thread]
       requireState(current?.pending?.token === pending.token, "请求状态已变更，已停止。")
       current.last = pending.fingerprint
+      if (toolError) current.toolError = toolError
+      else delete current.toolError
       current.profile = pending.profile
       if (pending.synced) current.synced = pending.synced
       if (typeof answer === "string") delete current.call

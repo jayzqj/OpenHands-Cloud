@@ -69,6 +69,35 @@ try {
     return body.error?.message ?? body.choices[0].message.content
   }
   const pin = () => JSON.parse(readFileSync(join(folder, hash("fixture") + ".json"))).pins[hash(session)]
+  const beforeReview = globalThis.fetch
+  const enabled = await OpenHandsCloud({ magpie: { option: (_, key) => key === "codex_review" } })
+  const reviewer = await enabled.auth.loader(async () => { throw Error("unexpected cloud auth") })
+  const properties = { outcome: { enum: ["allow","deny"] }, risk_level: {}, user_authorization: {}, rationale: {} }
+  let requests = 0
+  for (const mode of ["off","allow","deny","wrong-model","malformed","no-policy"]) {
+    const count = requests
+    globalThis.fetch = async (address, init) => {
+      requests++
+      assert.equal(address, "http://127.0.0.1:3425/v1/chat/completions")
+      assert(!new Headers(init.headers).has("authorization"))
+      const model = mode === "wrong-model" ? "other" : "codex/gpt-6.3-astra"
+      const content = mode === "malformed" ? "{" : JSON.stringify({
+        outcome: mode === "deny" ? "deny" : "allow", risk_level: "low", user_authorization: "high", rationale: "test",
+      })
+      return reply({ model, choices: [{ finish_reason: "stop", message: { content } }] })
+    }
+    const response = await (mode === "off" ? client : reviewer).fetch("https://app.all-hands.dev/v1/chat/completions", {
+      method: "POST", headers: { "x-codex-guardian": "true" },
+      body: JSON.stringify({ model: "pinned", messages: [{ role: mode === "no-policy" ? "user" : "system", content: "policy" }],
+        response_format: { type: "json_schema", json_schema: { schema: { properties } } } }),
+    })
+    assert.equal(requests - count, ["off","no-policy"].includes(mode) ? 0 : 1)
+    if (["allow","deny"].includes(mode)) {
+      assert.equal(response.status, 200)
+      assert.equal(JSON.parse((await response.json()).choices[0].message.content).outcome, mode)
+    } else assert.equal(response.status, 400)
+  }
+  globalThis.fetch = beforeReview
   await ask("OH 绑定 " + id)
   for (rejection of [400,401,403,422,429,500,503]) {
     await ask("reject", 400)
@@ -89,6 +118,37 @@ try {
     assert(!pin().pending && !pin().call)
   }
   alias = undefined
+  answer = "ok"
+  await ask("继续", 200, { tools })
+  assert.match(submitted.at(-1), /上次本地工具请求未执行：禁止通过工具/)
+  assert(!pin().toolError)
+  const rules = join(root, "AGENTS.md")
+  const prose = "Never print a token: ask first\nToken: 尽量节省"
+  writeFileSync(rules, prose)
+  await ask("sync rules")
+  assert(submitted.at(-1).includes(prose))
+  writeFileSync(rules, "PGPASSWORD=hunter2abc")
+  await ask("reject rules", 400)
+  rmSync(rules)
+  const heading = "C:\\Users\\John Doe\\.codex\\AGENTS.md instructions"
+  await ask(heading + "\nprivate", 400)
+  await ask(heading + "\n<INSTRUCTIONS>private</INSTRUCTIONS>\nhello")
+  assert.equal(submitted.at(-1), "hello")
+  const description = "d".repeat(250)
+  const many = Array.from({ length: 64 }, (_, index) => ({
+    type: "function", function: { name: "tool_" + index, description, parameters: { type: "object",
+      properties: Object.fromEntries(Array.from({ length: 8 }, (_, field) => ["field" + field, { type: "string", description }])) } },
+  }))
+  many[0].function.parameters.properties.field0.enum = ["AGENTS.md"]
+  many[1].function.parameters.properties.field0.enum = [{ hidden: "private" }]
+  many[2].function.parameters.properties.field0.const = "AGENTS.md"
+  await ask("many", 400, { tools: many }, "large")
+  assert.equal(creation.client_tools.length, 64)
+  assert.doesNotMatch(JSON.stringify(creation.client_tools), /AGENTS\.md|private/)
+  await ask("compat", 200, { tools: many })
+  const large = JSON.parse(submitted.at(-1).split("\n").at(-1))
+  assert(Object.keys(large.schemas).length >= 50)
+  assert.doesNotMatch(JSON.stringify(large), /AGENTS\.md|private/)
   for (answer of ['{"relay":null}\n{"relay":null,"relay2":null}', '{"name":"lookup","relay":null,"arguments":{}}']) {
     assert.match(await ask("bad relay " + submitted.length, 200, { tools }), /兼容协议校验失败/)
     assert(!pin().pending && !pin().call)
@@ -109,9 +169,29 @@ try {
   await ask("result", 200, { tools, messages: [{ role: "tool", tool_call_id: call.id, content }] })
   assert.match(submitted.at(-1), /demo\.txt/)
   assert(!submitted.at(-1).includes("sampleSecret"))
+  for (const output of ["AGENTS.md\nREADME.md", " AGENTS.md | 2 +-", "AGENTS.md\nprivate instructions"]) {
+    const next = await client.fetch("https://app.all-hands.dev/v1/chat/completions", {
+      method: "POST", headers: { "x-magpie-session": session }, body: JSON.stringify({ model: "pinned", ...callBody }),
+    })
+    const nextCall = (await next.json()).choices[0].message.tool_calls[0]
+    await ask("listing", 200, { tools, messages: [{ role: "tool", tool_call_id: nextCall.id, content: output }] })
+    if (output.includes("private")) assert(!submitted.at(-1).includes("private"))
+    else assert(submitted.at(-1).includes("AGENTS.md"))
+  }
   await ask("<permissions>private", 400)
   await ask("const apiKey = process.env.KEY")
   assert.equal(submitted.at(-1), "const apiKey = process.env.KEY")
+  for (const code of ["if (token === expected)", "const token = getToken()", "if (password == expected)"]) {
+    await ask(code)
+    assert.equal(submitted.at(-1), code)
+  }
+  for (const secret of ["PGPASSWORD=hunter2abc", "dbPassword=hunter2", "clientSecret: 'abc12345'",
+    "DB_PASSWORD=$ecret123", "SECRET_KEY=abc123", "privateKey: abc123",
+    JSON.stringify({ nested: JSON.stringify({ password: "hunter2" }) })]) {
+    await ask(secret)
+    assert.match(submitted.at(-1), /\[REDACTED\]/)
+    assert.doesNotMatch(submitted.at(-1), /hunter2|abc123|ecret123/)
+  }
   for (const secret of ["AWS_SECRET_ACCESS_KEY=example", "DB_TOKEN=example", "AKIA"+"A".repeat(16),
     "mysql://user:example@localhost/db", "xoxb-"+"1".repeat(22), "-----BEGIN PRIVATE KEY-----\nexample"]) {
     await ask(secret)
