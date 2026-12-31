@@ -112,10 +112,16 @@ try {
   assert.equal(models.find(item => item.id.startsWith("openhands-demo")).limit.context, 512000)
   assert.equal(models.find(item => item.id === "catalog-other").limit.context, 128000)
   answer = "Example C:\\Users\\John Doe\\.codex\\AGENTS.md instructions without <INSTRUCTIONS>"
-  await ask("You are performing a CONTEXT CHECKPOINT COMPACTION. Test")
+  answer += "\n/workspace/demo.html"
+  const compact = "You are performing a CONTEXT CHECKPOINT COMPACTION. Test"
+  assert.equal(await ask(compact), answer)
   const merged = "old input\n\nAnother language model started to solve this problem and produced a summary of its thinking process. " +
     "use the information in this summary to assist with your own analysis:\n" + answer
   answer = "done"
+  const before = submitted.length
+  assert.match(await ask(merged), /未收到新指令/)
+  assert.match(await ask(merged + "\n\nOH 帮助"), /OH 绑定/)
+  assert.equal(submitted.length, before)
   const follow = await client.fetch("https://app.all-hands.dev/v1/chat/completions", {
     method: "POST", headers: { "x-magpie-session": session },
     body: JSON.stringify({ model: "pinned", messages: [{ role: "user", content: merged + "\n\nnew request" }] }),
@@ -148,7 +154,7 @@ try {
   }
   alias = undefined
   answer = "ok"
-  await ask("继续", 200, { tools })
+  await ask("用正确参数再试一次", 200, { tools })
   assert.match(submitted.at(-1), /上次本地工具请求未执行：禁止通过工具/)
   assert(!pin().toolError)
   const rules = join(root, "AGENTS.md")
@@ -156,8 +162,10 @@ try {
   writeFileSync(rules, prose)
   await ask("sync rules")
   assert(submitted.at(-1).includes(prose))
-  writeFileSync(rules, "PGPASSWORD=hunter2abc")
-  await ask("reject rules", 400)
+  const rawRules = "Never log a password: ask first\nsecret: 禁止提交\n密码 password: 不要写入日志\nUse Bearer authentication\nPGPASSWORD=hunter2abc"
+  writeFileSync(rules, rawRules)
+  await ask("updated rules")
+  assert(submitted.at(-1).includes(rawRules))
   rmSync(rules)
   const heading = "C:\\Users\\John Doe\\.codex\\AGENTS.md instructions"
   await ask(heading + "\nprivate", 400)
@@ -189,23 +197,32 @@ try {
   const catalog = JSON.parse(submitted.at(-1).split("\n").at(-1))
   assert.equal(catalog.schemas.lookup.properties.api_key.anyOf.length, 2)
   await ask("解释 <permissions> 标签")
+  for (const sample of ["AGENTS.md\nsrc\nLICENSE", "  if (a < b) return\r\n  "]) {
+    await ask(sample)
+    assert.equal(submitted.at(-1), sample)
+  }
   const callBody = { tools, messages: [{ role: "user", content: 'OH 调用 lookup {"query":"status"}' }] }
   const command = await client.fetch("https://app.all-hands.dev/v1/chat/completions", {
     method: "POST", headers: { "x-magpie-session": session }, body: JSON.stringify({ model: "pinned", ...callBody }),
   })
   const call = (await command.json()).choices[0].message.tool_calls[0]
+  const count = submitted.length
+  const waiting = pin().call.id
+  assert.match(await ask(compact), /Await the existing/)
+  assert.equal(pin().call.id, waiting)
+  assert.equal(submitted.length, count)
   const content = [{type: "text", text: " M docs/AGENTS.md\n?? demo.txt\nDB_TOKEN=sampleSecret"}]
   await ask("result", 200, { tools, messages: [{ role: "tool", tool_call_id: call.id, content }] })
   assert.match(submitted.at(-1), /demo\.txt/)
-  assert(!submitted.at(-1).includes("sampleSecret"))
-  for (const output of ["AGENTS.md\nREADME.md", " AGENTS.md | 2 +-", "AGENTS.md\nprivate instructions"]) {
+  assert(submitted.at(-1).includes("sampleSecret"))
+  const long = "abcd".repeat(51200)
+  for (const output of ["AGENTS.md\nsrc\nLICENSE", " AGENTS.md | 2 +-", "AGENTS.md\nprivate instructions", "-rw-r--r-- 1 test test 42 Dec 31 AGENTS.md", long]) {
     const next = await client.fetch("https://app.all-hands.dev/v1/chat/completions", {
       method: "POST", headers: { "x-magpie-session": session }, body: JSON.stringify({ model: "pinned", ...callBody }),
     })
     const nextCall = (await next.json()).choices[0].message.tool_calls[0]
     await ask("listing", 200, { tools, messages: [{ role: "tool", tool_call_id: nextCall.id, content: output }] })
-    if (output.includes("private")) assert(!submitted.at(-1).includes("private"))
-    else assert(submitted.at(-1).includes("AGENTS.md"))
+    assert.equal(JSON.parse(submitted.at(-1).split("\n")[1])[0].output, output)
   }
   await ask("<permissions>private", 400)
   await ask("const apiKey = process.env.KEY")
@@ -218,13 +235,18 @@ try {
     "DB_PASSWORD=$ecret123", "SECRET_KEY=abc123", "privateKey: abc123",
     JSON.stringify({ nested: JSON.stringify({ password: "hunter2" }) })]) {
     await ask(secret)
-    assert.match(submitted.at(-1), /\[REDACTED\]/)
-    assert.doesNotMatch(submitted.at(-1), /hunter2|abc123|ecret123/)
+    assert.equal(submitted.at(-1), secret)
   }
   for (const secret of ["AWS_SECRET_ACCESS_KEY=example", "DB_TOKEN=example", "AKIA"+"A".repeat(16),
     "mysql://user:example@localhost/db", "xoxb-"+"1".repeat(22), "-----BEGIN PRIVATE KEY-----\nexample"]) {
     await ask(secret)
-    assert(!submitted.at(-1).includes("example") && submitted.at(-1) !== secret)
+    assert.equal(submitted.at(-1), secret)
+  }
+  for (const code of ["  getToken(user)\nreq.headers.token\npassword: string\nmax_token: 4096  ", long]) {
+    const started = performance.now()
+    await ask(code)
+    assert.equal(submitted.at(-1), code)
+    assert(performance.now() - started < 5000)
   }
   const lock = join(folder, "bindings.lock")
   writeFileSync(lock, String(process.pid))
